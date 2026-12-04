@@ -211,7 +211,135 @@ def _rebuild_end_face(end_face, old_caps, new_caps):
     return f
 
 
+def _vertex_near(edges, p):
+    return min((v for e in edges for v in e.Vertexes), key=lambda v: (v.Point - p).Length)
+
+
+def _ordered_from(first, others):
+    """Edges in wire order, starting with `first` in its own direction, connected by shared vertices."""
+    out = [first]
+    cur = _vertex_near([first], first.valueAt(first.LastParameter))
+    rest = list(others)
+    while rest:
+        nxt = next((x for x in rest if any(v.isSame(cur) for v in x.Vertexes)), None)
+        if nxt is None:
+            raise FilletError("blend boundary does not connect")
+        rest.remove(nxt)
+        out.append(nxt)
+        other = [v for v in nxt.Vertexes if not v.isSame(cur)]
+        cur = other[0] if other else cur
+    return out
+
+
+def _forward(x):
+    return x.reversed() if x.Orientation == "Reversed" else x
+
+
+def _oriented_like(old_edge, new_edge):
+    """(old, new) pair for replaceShape with new running the same way as old."""
+    o, n = _forward(old_edge), _forward(new_edge)
+    m = o.valueAt(0.5 * sum(o.ParameterRange))
+    to = o.Curve.tangent(o.Curve.parameter(m))[0]
+    tn = n.Curve.tangent(n.Curve.parameter(m))[0]
+    return (o, n if to.dot(tn) > 0 else n.reversed())
+
+
+def _bounded_face(surface, wire, pcurves=True):
+    """Face on `surface` bounded by `wire`, keeping the wire's edges (no copies)."""
+    for w in (wire, wire.reversed()):
+        cand = Part.Face(surface, w)
+        if pcurves:
+            # MakeFace(surface, wire) adds no pcurves on a curved surface; add them in place so
+            # edges stay shared with the neighbour faces (ShapeFix_Edge edits the edge itself).
+            sfe = Part.ShapeFix.Edge()
+            for x in cand.Edges:
+                sfe.fixAddPCurve(x, cand, False, 1e-7)
+                sfe.fixSameParameter(x)
+                sfe.fixVertexTolerance(x, cand)
+        if cand.Area > 0:
+            return cand
+    return None
+
+
+def _rebuild_face_with(face, swaps):
+    """Copy of `face` with edges replaced per swaps [(old, new)], rebuilt from an ordered wire."""
+    if len(face.Wires) > 1:
+        raise NotSupportedYet("end faces with holes are not handled yet")
+    edges = [e for e in face.OuterWire.Edges if not any(e.isSame(o) for o, _ in swaps)]
+    edges += [n for _, n in swaps]
+    first = next(e for e in edges if any(e.isSame(n) for _, n in swaps))
+    rest = [e for e in edges if not e.isSame(first)]
+    wire = Part.Wire(_ordered_from(first, rest))
+    new = _bounded_face(face.Surface, wire, pcurves="Plane" not in face.Surface.TypeId)
+    if new is None:
+        raise FilletError("could not rebuild a trimmed end face")
+    p = _points_on_face(face, 1)[0]
+    try:
+        if _normal_at_point(new, p).dot(_normal_at_point(face, p)) < 0:
+            new.reverse()
+    except Exception:
+        pass
+    return new
+
+
+def _assemble_shared(scaffold, builds):
+    """Swap in the new faces so they share the scaffold's exact contact edges and vertices.
+
+    No sewing: faces share edges by identity, so nothing depends on a sewing tolerance.
+    Used for open (non-closed) blends.
+    """
+    replacements = []
+    end_new = {}  # end face hash -> [face, [(old cap, new cap)]]
+    for b in builds:
+        surf = b["surface"]
+        (eA, _), (eB, _) = b["contacts"]
+        u0, u1, _, _ = surf.bounds()
+        new_caps = []
+        for cap_edge, end_face in b["caps"]:
+            iso = min((Part.Edge(surf.uIso(u)) for u in (u0, u1)), key=lambda c: c.distToShape(cap_edge)[0])
+            iso = iso.replaceShape([(v, _vertex_near([eA, eB], v.Point)) for v in iso.Vertexes])
+            new_caps.append(iso)
+            end_new.setdefault(end_face.hashCode(), [end_face, []])[1].append((cap_edge, iso))
+        wire = Part.Wire(_ordered_from(eA, [eB] + new_caps))
+        face = _bounded_face(surf, wire)
+        if face is None:
+            raise FilletError("could not bound the blend surface by its contact edges")
+        p = _points_on_face(b["old"], 1)[0]
+        if _normal_at_point(face, p).dot(_normal_at_point(b["old"], p)) < 0:
+            face.reverse()
+        b["face"] = face
+        replacements.append((b["old"], face))
+    for end_face, caps in end_new.values():
+        replacements.append((end_face, _rebuild_face_with(end_face, caps)))
+    out = scaffold.replaceShape(replacements)
+    shells = out.Shells
+    if len(shells) != 1 or not shells[0].isClosed():
+        raise FilletError("replacing the fillet faces did not give a closed shell")
+    solid = Part.Solid(shells[0])
+    if solid.Volume < 0:
+        solid = Part.Solid(shells[0].reversed())
+    return solid
+
+
 def _assemble(scaffold, builds, sew_tol):
+    shared_err = None
+    if all(not b["closed"] for b in builds):
+        try:
+            solid = _assemble_shared(scaffold, builds)
+            if solid.isValid():
+                return solid
+            shared_err = "shared-edge result invalid"
+        except (FilletError, Part.OCCError) as exc:
+            shared_err = str(exc)
+        for b in builds:
+            b["face"] = b["surface"].toShape()
+    try:
+        return _assemble_sewn(scaffold, builds, sew_tol)
+    except FilletError as exc:
+        raise FilletError(f"{exc}" + (f" (shared-edge attempt: {shared_err})" if shared_err else ""))
+
+
+def _assemble_sewn(scaffold, builds, sew_tol):
     old_fillets = [b["old"] for b in builds]
     end_map = {}  # end face hash -> (face, [old caps], [new caps])
     for b in builds:
@@ -278,7 +406,7 @@ def _check(result_shape, builds, radius, k, tolerances=None):
 
 
 def g2_fillet(shape, edges, size, continuity=2, tension=0.5, mode="radius",
-              stations=(24, 48, 96), check=True, sew_tol=1e-6, tolerances=None):
+              stations=(24, 48, 96, 192), check=True, sew_tol=1e-6, tolerances=None):
     """Fillet `edges` of solid `shape`.
 
     size: equivalent rolling-ball radius (mode='radius') or chord between contact lines
@@ -334,8 +462,13 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
     for n_st in stations:
         builds = [_build_one(shape, edge, scaffold, ff, fillet_faces, k, tension, n_st, radius)
                   for ff in fillet_faces]
+        dev = max(_contact_deviation(b) for b in builds)
+        if dev > MAX_CONTACT_DEV and n_st != stations[-1]:
+            last_err = FilletError(f"blend misses its contact lines by {dev:.2e} mm")
+            continue
+        tol = max(sew_tol, 2.0 * dev)
         try:
-            solid = _assemble(scaffold, builds, sew_tol)
+            solid = _assemble(scaffold, builds, tol)
         except FilletError as exc:
             last_err = exc
             continue
@@ -346,11 +479,25 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
             return solid, [], []
         reports, ffaces = _check(solid, builds, radius, k, tolerances)
         if all(r.level() >= k for _, r in reports):
-            msgs.append(f"edge done with {n_st} stations")
+            msgs.append(f"edge done with {n_st} stations, contact deviation {dev:.1e} mm")
             return solid, reports, ffaces
         last_err = FilletError("continuity check failed: " + "; ".join(r.summary() for _, r in reports))
         best = (solid, reports, ffaces)
-    if isinstance(last_err, FilletError) and str(last_err).startswith("continuity") and best:
-        msgs.append(str(last_err))
+    if best is not None:
+        msgs.append("WARNING " + str(last_err))
         return best
     raise last_err
+
+
+MAX_CONTACT_DEV = 1e-4  # mm; well inside the 1e-3 mm G0 tolerance
+
+
+def _contact_deviation(build, samples=60):
+    worst = 0.0
+    face = build["face"]
+    for e, _ in build["contacts"]:
+        t0, t1 = e.ParameterRange
+        for i in range(samples):
+            p = e.valueAt(t0 + (t1 - t0) * (i + 0.5) / samples)
+            worst = max(worst, face.distToShape(Part.Vertex(p))[0])
+    return worst

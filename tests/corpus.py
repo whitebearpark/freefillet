@@ -88,10 +88,11 @@ def freeform_top():
 def freeform_both():
     """Two B-spline faces (top and front) meeting along a freeform edge."""
     s, _, _, _ = freeform_top()
-    front = _height_sheet(lambda x, z: 1.2 * math.sin(x / 6.0) + 0.8 * math.cos(z / 5.0), -5, 45, -5, 35)
-    front.rotate(V(0, 0, 0), V(1, 0, 0), 90)  # sheet now spans x, z with y = -f(x, z)
-    s = _slice_keep(s, front, lambda ps: max(ps, key=lambda p: p.Volume))
-    e = max((e for e in s.Edges if e.BoundBox.YMax < 3 and e.BoundBox.ZMin > 10), key=lambda e: e.Length)
+    # rotating +90 deg about x maps the sheet z = f(x, y') to y = -f(x, z): keep y in [2, 4]
+    front = _height_sheet(lambda x, z: -3.0 + 0.6 * math.sin(x / 6.0) + 0.4 * math.cos(z / 5.0), -5, 45, -5, 35)
+    front.rotate(V(0, 0, 0), V(1, 0, 0), 90)
+    s = _slice_keep(s, front, lambda ps: max(ps, key=lambda p: p.CenterOfMass.y))
+    e = max((e for e in s.Edges if e.BoundBox.YMax < 5 and e.BoundBox.ZMin > 10), key=lambda e: e.Length)
     return s, [e], 2.5, "ok"
 
 
