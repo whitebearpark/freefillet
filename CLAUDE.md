@@ -28,6 +28,8 @@ The GUI renderer needs `xvfb-run -a <prefix>/bin/freecad tools/make_review.py`.
   (export-cleanliness check every result must pass).
 - `freecad/g2fillet/features/`: the FeaturePython object. `init_gui.py`: workbench.
 - `tests/corpus.py`: the test solids (CASES). Add a case for every new bug or feature.
+- `tests/reference/fusion/`: the user's Fusion G2 corner STEP files (setback, rolling ball) for
+  calibrating Phase 4; measurements in its README.
 
 ## Rules learned the hard way
 - A result must pass `analysis.integrity.export_problems` (tolerances <= 1e-3 mm, 2D/3D edge
