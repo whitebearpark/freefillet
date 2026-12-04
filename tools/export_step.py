@@ -31,18 +31,21 @@ V = App.Vector
 OUT = sys.argv[-1] if len(sys.argv) > 1 and not sys.argv[-1].endswith(".py") else os.path.join(ROOT, "review", "step")
 os.makedirs(OUT, exist_ok=True)
 lines = []
+# One radius for every case (easy to match in other CAD); version tag goes in every file name.
+EXPORT_RADIUS = float(os.environ.get("G2F_EXPORT_RADIUS", "3"))
+VERSION = os.environ.get("G2F_EXPORT_VERSION", "v2")
 FRONT_Y = 0.0
 
 
 def check_reimported(path, expected, sizes):
-    """Re-read the STEP file and measure every tangent seam of every non-planar B-spline face."""
+    """Re-read the STEP file and measure every tangent seam of every non-planar face."""
     shape = Part.read(path)
     out = []
     front = [s for s in shape.Solids if s.BoundBox.Center.y < FRONT_Y]
     for solid, k, size in zip(sorted(front, key=lambda s: s.BoundBox.XMin), expected, sizes):
         worst = 9
         for f in solid.Faces:
-            if "BSpline" not in f.Surface.TypeId or f.Area < 1e-6:
+            if "Plane" in f.Surface.TypeId or f.Area < 1e-6:
                 continue
             for e in f.Edges:
                 nbs = [g for g in solid.ancestorsOfType(e, Part.Face) if not g.isSame(f)]
@@ -50,7 +53,7 @@ def check_reimported(path, expected, sizes):
                     continue
                 try:
                     rep = seam_report(nbs[0], f, e, samples=25, ref_radius=size)
-                except ArithmeticError:
+                except (ArithmeticError, ValueError):  # incl. numpy LinAlgError
                     continue  # degenerate seam (sharp end edge seen edge-on); not a contact seam
                 if rep.g1 < 1.0:  # tangent seams only (skip the sharp end edges)
                     worst = min(worst, rep.level())
@@ -63,6 +66,7 @@ for name, build in CASES.items():
     shape, edges, size, expect = build()
     if expect != "ok":
         continue
+    size = EXPORT_RADIUS
     gap = shape.BoundBox.XLength * 1.3
     back = shape.BoundBox.YLength * 1.6
     FRONT_Y = shape.BoundBox.YMax + 0.3 * shape.BoundBox.YLength
@@ -86,7 +90,7 @@ for name, build in CASES.items():
         o.Label = f"{name}_plain_for_G{k}"
         o.Shape = p
         objs.append(o)
-    path = os.path.join(OUT, f"{name}.step")
+    path = os.path.join(OUT, f"{name}_{VERSION}.step")
     Import.export(objs, path)
     levels, nsol, problems = check_reimported(path, [1, 2, 3], [size] * 3)
     lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 -> {levels}, "

@@ -545,6 +545,15 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
     fillet_faces = [f for f in scaffold.Faces if _is_new_face(f, skin, 1e-5 * scale)]
     if not fillet_faces:
         raise FilletError("no fillet face produced")
+    if k == 1 and abs(tension - 0.5) < 1e-9:
+        # Default G1 is the exact rolling-ball (circular) fillet, as in Fusion's "tangent"
+        # fillet: OCCT's scaffold already is that. Other tensions use our cubic sections.
+        solid = Part.Solid(scaffold.Shells[0]) if not scaffold.Solids else scaffold.Solids[0]
+        if not check:
+            return solid, [], []
+        reports, ffaces = _check(solid, [{"face": f} for f in fillet_faces], radius, k, tolerances)
+        msgs.append("G1 at default tension: exact rolling-ball fillet")
+        return solid, reports, ffaces
     last_err = None
     best = None
     for n_st in stations:

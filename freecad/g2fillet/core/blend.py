@@ -97,6 +97,13 @@ def tension_to_tau(tension):
     return 0.2 + 0.8 * tension
 
 
+# Fraction of the contact-to-contact chord used for the end control spread at tension 0.5.
+# Calibrated against Fusion 360's stock G2 ("curvature") fillet: its section curvature profile
+# matches ours with a spread of 0.42 x chord on both a 90 deg box edge (0.424) and a shallow
+# cone/plate turn (0.414). See DECISIONS D-010.
+CHORD_SPREAD = 0.424
+
+
 def section_poles(a, b, k, tension=0.5):
     """Bezier control points (list of n+1 vectors) for a G<k> section from end a to end b."""
     if k not in (1, 2, 3):
@@ -104,8 +111,14 @@ def section_poles(a, b, k, tension=0.5):
     n = 2 * k + 1
     da, db = _tangent_line_distance(a, b)
     tau = tension_to_tau(tension)
-    pa = _end_controls(a, k, n, da, tau)
-    pb = _end_controls(b, k, n, db, tau)
+    if k >= 2:
+        # spread proportional to the chord, never past the tangent lines' corner
+        spread = CHORD_SPREAD * (tau / tension_to_tau(0.5)) * (b.P - a.P).Length
+        ta, tb = min(spread, 0.98 * da) / da, min(spread, 0.98 * db) / db
+    else:
+        ta = tb = tau
+    pa = _end_controls(a, k, n, da, ta)
+    pb = _end_controls(b, k, n, db, tb)
     return pa + list(reversed(pb))
 
 

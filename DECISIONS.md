@@ -83,3 +83,17 @@ tolerances come from the measured gaps (`_raise_vertex_tolerances`), not ShapeFi
 now has to pass `analysis/integrity.export_problems`: all tolerances <= 1e-3 mm and every
 edge's 2D curve within 1e-3 mm of its 3D curve. Otherwise the shared-edge path is rejected.
 The corpus tests and the STEP exporter both assert it.
+
+## D-010 Section shape calibrated against Fusion 360 (stock settings)
+The user filleted the same solids in Fusion (Tangent / Curvature, default weight) and sent the
+STEP files back. Measured on sections through the fillets:
+- contact lines identical to ours (equivalent radius confirmed again);
+- Fusion's Tangent fillet is an exact circle. Our cubic section varied +-5% in curvature, so
+  G1 at default tension now returns OCCT's rolling-ball face itself;
+- Fusion's G2 section (a C2 cubic B-spline, 7-10 poles) matches our quintic when the end
+  control spread is 0.42 x chord (0.424 on a 90 deg box edge, 0.414 on the shallow cone/plate
+  turn). Spreading by the tangent-corner distance (D-007) matched on the box but gave a
+  curvature hump near the cone contact (the bright band the user saw). Spread is now
+  CHORD_SPREAD x chord, scaled by tension, capped at 0.98 x the corner distance.
+  Section-curvature RMS difference vs Fusion on the cone: 0.137 -> 0.024 (1/mm).
+- Still to confirm: wide-turn (wedge_60) and freeform cases against Fusion (v2 files).
