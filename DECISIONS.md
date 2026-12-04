@@ -165,3 +165,10 @@ Also: `_is_seam` never fired (FreeCAD has no `Face.isSeam`, and `Face.Edges` lis
 once). It now counts the edge in `Wire.OrderedEdges`, where a seam appears twice.
 The G1 fast path (OCCT's own face) now runs `export_problems` too: on a 4 mm rib at R3,
 OCCT returned a "valid" fillet with a 31 mm tolerance.
+
+## D-015 Phase 3 accepted after Fusion review (v4)
+The user compared the v4 STEP set in Fusion renders against Fusion's own fillets of the plain
+copies: `chain_stadium_loop` (G1/G2/G3 vs Fusion, highlights run through the chain joints
+without a visible break) and `rib_on_cylinder` (G1-G3 vs Fusion, including close-ups of the G3
+contact tangency and its end on the cylinder). Verdict: looks right, no visible defects. No
+section-shape constants were changed in Phase 3, so the D-010/D-011 calibration still holds.

@@ -1,7 +1,7 @@
 # FreeFillet (internal package name: g2fillet)
 
 FreeCAD add-on: G1/G2/G3 fillets on solid edges, plus curvature combs, zebra stripes and a
-seam continuity report. Read `DECISIONS.md` (why things are the way they are, D-001..D-014)
+seam continuity report. Read `DECISIONS.md` (why things are the way they are, D-001..D-015)
 and `KNOWN_ISSUES.md` before changing the algorithm.
 
 ## Setup (cloud container has no FreeCAD)
@@ -49,7 +49,7 @@ The GUI renderer needs `xvfb-run -a <prefix>/bin/freecad tools/make_review.py`.
   copies edges; read `Vector2d` as `.x/.y`, not by unpacking.
 
 ## Status
-Phases 0-3 done (single edges, closed loops, tangent chains, fillets ending on curved faces;
+Phases 0-3 done and accepted after Fusion review (single edges, closed loops, tangent chains, fillets ending on curved faces;
 any face types). Chain joints are required at G1 only (`required_level`). Next: Phase 4
 (setback corners).
 Commit messages: no model names. Push to `main` only when the user asks.

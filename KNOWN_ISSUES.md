@@ -13,4 +13,5 @@ Each issue names the corpus case (in `tests/corpus.py`) that reproduces it, or t
 | Zebra stripes follow the camera only when re-run | Static per run | Hook a camera sensor to refresh |
 | PartDesign Body | The feature is a Part feature (works on a Body's tip shape, sits outside the Body) | PartDesign::FeaturePython wrapper, Phase 5 |
 | `make_review.py`: some shaded shots are blank (`box_convex_90`, all three; G1 of `end_on_cylinder`) | Renderer only; same with the pre-Phase-3 script. Zebra and comb shots are fine | Check camera placement for the first shot |
+| Phase 3 Fusion comparison by eye only (renders) | Chain and curved-end shapes not yet measured against Fusion section curvature | Measure from the user's Fusion STEP files if a difference is ever seen |
 | Only tested on FreeCAD 1.1.3 / OCCT 7.9.3 | 26.3 (OCCT 8) not yet run | Run the suite on 26.3 RC |
