@@ -70,3 +70,16 @@ The Curves workbench is optional. A Coin sphere map (`SoTextureCoordinateEnviron
 striped flat faces, so it was rejected. Instead, the texture coordinate per vertex is the
 reflected view ray projected on a light axis: true reflection lines, one colour on flat
 faces. It is computed for the current camera; re-run after rotating.
+
+## D-009 Export integrity is part of "done"
+A user-visible bug: in Fusion the wedge/box fillets looked tapered and changed on zoom.
+FreeCAD showed nothing wrong. Cause: when the cap edge was built, the scaffold vertex swapped
+in kept the orientation it had in a reversed contact edge, so the cap's start vertex was
+tagged as its end. `ShapeFix_Edge.fixVertexTolerance` then "fixed" this by growing that
+vertex's tolerance to the cap length (4-8 mm). FreeCAD's checker accepted it; Fusion honours
+tolerances and bent the fillet end to fit.
+Fixes: the swapped vertex takes the orientation of the vertex it replaces, and vertex
+tolerances come from the measured gaps (`_raise_vertex_tolerances`), not ShapeFix. Every result
+now has to pass `analysis/integrity.export_problems`: all tolerances <= 1e-3 mm and every
+edge's 2D curve within 1e-3 mm of its 3D curve. Otherwise the shared-edge path is rejected.
+The corpus tests and the STEP exporter both assert it.

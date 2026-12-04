@@ -4,6 +4,7 @@ import unittest
 import FreeCAD as App
 import Part
 
+from freecad.g2fillet.analysis.integrity import export_problems
 from freecad.g2fillet.core.fillet import g2_fillet, chord_to_radius
 from tests.corpus import CASES, box_convex_90, wedge_120, freeform_top, freeform_both
 
@@ -28,6 +29,8 @@ class CorpusAllLevels(unittest.TestCase):
         # removing a fillet's worth of material: a little, never more than the scaffold strip
         self.assertLess(r.shape.Volume, shape.Volume + 1e-6 if "concave" not in name else shape.Volume * 1.1)
         self.assertGreaterEqual(len(r.reports), 2, "both contact seams must be measured")
+        # export-clean: small tolerances, 2D curves agree with 3D (other CAD trims with them)
+        self.assertEqual(export_problems(r.shape), [], f"{name} G{k}")
         for label, rep in r.reports:
             self.assertGreaterEqual(rep.level(), k, f"{name} G{k} {label}: {rep.summary()}")
 

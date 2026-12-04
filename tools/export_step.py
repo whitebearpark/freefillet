@@ -1,4 +1,6 @@
-"""Export each corpus case as STEP: G1 | G2 | G3 bodies side by side, named.
+"""Export each corpus case as STEP: G1 | G2 | G3 bodies side by side, named, and behind
+them (+Y) a row of three unfilleted copies (`<case>_plain_for_G<k>`) to fillet in another CAD
+system for a side-by-side comparison.
 
     freecadcmd tools/export_step.py [out_dir]
 
@@ -23,18 +25,21 @@ import Import  # noqa: E402
 from tests.corpus import CASES  # noqa: E402
 from freecad.g2fillet.core.fillet import g2_fillet  # noqa: E402
 from freecad.g2fillet.analysis.continuity import seam_report  # noqa: E402
+from freecad.g2fillet.analysis.integrity import export_problems  # noqa: E402
 
 V = App.Vector
 OUT = sys.argv[-1] if len(sys.argv) > 1 and not sys.argv[-1].endswith(".py") else os.path.join(ROOT, "review", "step")
 os.makedirs(OUT, exist_ok=True)
 lines = []
+FRONT_Y = 0.0
 
 
 def check_reimported(path, expected, sizes):
     """Re-read the STEP file and measure every tangent seam of every non-planar B-spline face."""
     shape = Part.read(path)
     out = []
-    for solid, k, size in zip(sorted(shape.Solids, key=lambda s: s.BoundBox.XMin), expected, sizes):
+    front = [s for s in shape.Solids if s.BoundBox.Center.y < FRONT_Y]
+    for solid, k, size in zip(sorted(front, key=lambda s: s.BoundBox.XMin), expected, sizes):
         worst = 9
         for f in solid.Faces:
             if "BSpline" not in f.Surface.TypeId or f.Area < 1e-6:
@@ -50,7 +55,8 @@ def check_reimported(path, expected, sizes):
                 if rep.g1 < 1.0:  # tangent seams only (skip the sharp end edges)
                     worst = min(worst, rep.level())
         out.append(worst)
-    return out, len(shape.Solids)
+    problems = [p for s in shape.Solids for p in export_problems(s)]
+    return out, len(shape.Solids), problems
 
 
 for name, build in CASES.items():
@@ -58,6 +64,8 @@ for name, build in CASES.items():
     if expect != "ok":
         continue
     gap = shape.BoundBox.XLength * 1.3
+    back = shape.BoundBox.YLength * 1.6
+    FRONT_Y = shape.BoundBox.YMax + 0.3 * shape.BoundBox.YLength
     doc = App.newDocument(name)
     objs = []
     for k in (1, 2, 3):
@@ -71,10 +79,18 @@ for name, build in CASES.items():
         o.Label = f"{name}_G{k}"
         o.Shape = s
         objs.append(o)
+    for k in (1, 2, 3):
+        p = shape.copy()
+        p.translate(V(gap * (k - 1), back, 0))
+        o = doc.addObject("Part::Feature", f"Plain{k}")
+        o.Label = f"{name}_plain_for_G{k}"
+        o.Shape = p
+        objs.append(o)
     path = os.path.join(OUT, f"{name}.step")
     Import.export(objs, path)
-    levels, nsol = check_reimported(path, [1, 2, 3], [size] * 3)
-    lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 bodies -> {levels}")
+    levels, nsol, problems = check_reimported(path, [1, 2, 3], [size] * 3)
+    lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 -> {levels}, "
+                 f"export integrity: {'clean' if not problems else problems}")
     App.closeDocument(doc.Name)
 
 with open(os.path.join(OUT, "export_check.txt"), "w") as fh:

@@ -266,6 +266,17 @@ def _vertex_near(edges, p):
     return min((v for e in edges for v in e.Vertexes), key=lambda v: (v.Point - p).Length)
 
 
+def _same_orientation(shape, like):
+    """`shape` (same TShape, so still shared) carrying `like`'s orientation.
+
+    A vertex taken from a reversed contact edge comes out REVERSED; swapped into the start of a
+    cap edge as-is, the cap's start would be tagged as its end and the face loop broke.
+    """
+    if shape.Orientation != like.Orientation:
+        shape.Orientation = like.Orientation
+    return shape
+
+
 def _ordered_from(first, others):
     """Edges in wire order, starting with `first` in its own direction, connected by shared vertices."""
     out = [first]
@@ -295,6 +306,28 @@ def _oriented_like(old_edge, new_edge):
     return (o, n if to.dot(tn) > 0 else n.reversed())
 
 
+def _raise_vertex_tolerances(face):
+    """Grow each vertex tolerance to cover the real gap to its edges' ends (3D and on `face`).
+
+    Replaces ShapeFix_Edge.fixVertexTolerance, which on our iso cap edges paired a vertex with
+    the far end and grew its tolerance to the cap length (mm-sized; Fusion then warped the
+    fillet end after STEP export).
+    """
+    for e in face.Edges:
+        a, b = e.ParameterRange
+        ends = [(e.valueAt(a), e.valueAt(b))]
+        try:
+            c2, pa, pb = face.curveOnSurface(e)[:3]
+            ends.append(tuple(face.Surface.value(c2.value(t).x, c2.value(t).y) for t in (pa, pb)))
+        except Exception:  # noqa: BLE001 - no stored pcurve (planes): nothing more to cover
+            pass
+        for v in e.Vertexes:
+            gap = max(min((v.Point - p).Length for p in pair) for pair in ends)
+            need = max(gap * 1.5, e.Tolerance)  # a vertex must also cover its edge's tolerance
+            if need > v.Tolerance:
+                v.limitTolerance(need, 1e9)  # raises only; edits the shared vertex in place
+
+
 def _bounded_face(surface, wire, pcurves=True):
     """Face on `surface` bounded by `wire`, keeping the wire's edges (no copies)."""
     for w in (wire, wire.reversed()):
@@ -306,8 +339,9 @@ def _bounded_face(surface, wire, pcurves=True):
             for x in cand.Edges:
                 sfe.fixAddPCurve(x, cand, False, 1e-7)
                 sfe.fixSameParameter(x)
-                sfe.fixVertexTolerance(x, cand)
         if cand.Area > 0:
+            if pcurves:
+                _raise_vertex_tolerances(cand)
             return cand
     return None
 
@@ -348,7 +382,8 @@ def _assemble_shared(scaffold, builds):
         new_caps = []
         for cap_edge, end_face in b["caps"]:
             iso = min((Part.Edge(surf.uIso(u)) for u in (u0, u1)), key=lambda c: c.distToShape(cap_edge)[0])
-            iso = iso.replaceShape([(v, _vertex_near([eA, eB], v.Point)) for v in iso.Vertexes])
+            iso = iso.replaceShape([(v, _same_orientation(_vertex_near([eA, eB], v.Point), v))
+                                    for v in iso.Vertexes])
             new_caps.append(iso)
             end_new.setdefault(end_face.hashCode(), [end_face, []])[1].append((cap_edge, iso))
         wire = Part.Wire(_ordered_from(eA, [eB] + new_caps))
@@ -377,9 +412,11 @@ def _assemble(scaffold, builds, sew_tol):
     if all(not b["closed"] for b in builds):
         try:
             solid = _assemble_shared(scaffold, builds)
-            if solid.isValid():
+            from ..analysis.integrity import export_problems
+            problems = export_problems(solid)
+            if solid.isValid() and not problems:
                 return solid
-            shared_err = "shared-edge result invalid"
+            shared_err = "; ".join(problems) or "shared-edge result invalid"
         except (FilletError, Part.OCCError) as exc:
             shared_err = str(exc)
         for b in builds:
