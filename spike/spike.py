@@ -60,12 +60,10 @@ def _():
     s.buildFromPolesMultsKnots(
         [[V(i, j, (i - 1.5) ** 2 * 0.3 + j * 0.1) for j in range(4)] for i in range(4)],
         [4, 4], [4, 4], [0, 1], [0, 1], False, False, 3, 3)
-    d1 = s.getD1(0.3, 0.4)
-    d2 = s.getD2(0.3, 0.4)
-    d3 = s.getD3(0.3, 0.4)
-    dn = s.getDN(0.3, 0.4, 3, 0)
+    # getD1/getD2/getD3 are not exposed on surfaces in 1.1; getDN covers every order
+    dn = [s.getDN(0.3, 0.4, i, j) for i, j in ((1, 0), (0, 1), (2, 0), (1, 1), (3, 0))]
     k = s.curvature(0.3, 0.4, "Max")
-    return f"D1 {len(d1)} items, D2 {len(d2)}, D3 {len(d3)}, DN(3,0)={dn}, kmax={k:.4f}"
+    return f"getDN orders up to 3 ok ({dn[-1]}), kmax={k:.4f}"
 
 
 @check("Part.makeFilletShape / Shape.makeFillet (OCCT G1 fillet)")
@@ -84,19 +82,30 @@ def _():
 def _():
     r = box.makeFillet(2.0, [top_front_edge(box)])
     fil = [f for f in r.Faces if f.Surface.__class__.__name__ == "Cylinder"][0]
-    bs = fil.Surface.toBSpline() if hasattr(fil.Surface, "toBSpline") else fil.toNurbs().Faces[0].Surface
+    bs = fil.toNurbs().Faces[0].Surface  # Cylinder.toBSpline() refuses (unbounded surface)
     newf = Part.Face(bs, fil.OuterWire)
+    newf.validate()
+    u0, u1, v0, v1 = fil.ParameterRange
+    if newf.normalAt(0.5, 0.5).dot(fil.normalAt((u0 + u1) / 2, (v0 + v1) / 2)) < 0:
+        newf.reverse()
     out = r.replaceShape([(fil, newf)])
-    sol = Part.Solid(Part.Shell(out.Faces)) if out.ShapeType != "Solid" else out
-    return f"result type {out.ShapeType}, valid={sol.isValid()}, newface valid={newf.isValid()}"
+    sol = Part.Solid(out.Shells[0])
+    return (f"valid solid={sol.isValid()}, volume {sol.Volume:.6f} vs {r.Volume:.6f}; "
+            "needs face orientation matched and pcurves added (see DECISIONS D-004)")
 
 
-@check("Part.Face(surface, wire) with existing edges")
+@check("Part.Face(surface, wire) keeps edges but adds no pcurves")
 def _():
     r = box.makeFillet(2.0, [top_front_edge(box)])
     fil = [f for f in r.Faces if f.Surface.__class__.__name__ == "Cylinder"][0]
     f2 = Part.Face(fil.Surface, fil.OuterWire)
-    return f"valid={f2.isValid()} area {f2.Area:.4f} vs {fil.Area:.4f}"
+    before = f2.isValid()
+    sfe = Part.ShapeFix.Edge()
+    for e in f2.Edges:
+        sfe.fixAddPCurve(e, f2, False, 1e-7)
+        sfe.fixSameParameter(e)
+        sfe.fixVertexTolerance(e, f2)
+    return f"valid before ShapeFix.Edge={before}, after={f2.isValid()} (edges kept in place)"
 
 
 @check("Part.GeomPlate (Part.makeFilledFace / GeomPlate)")
@@ -168,10 +177,13 @@ def _():
     return f"deg7 ok ({s.UDegree},{s.VDegree}); approximate ok ({s2.UDegree},{s2.VDegree})"
 
 
-@check("Curves workbench importable")
+@check("Curves workbench (optional)")
 def _():
-    import freecad.Curves  # noqa: F401
-    return "installed"
+    try:
+        import freecad.Curves  # noqa: F401
+        return "installed"
+    except ImportError:
+        return "not installed here; not required (built-in zebra and combs)"
 
 
 def write_report():

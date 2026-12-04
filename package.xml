@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>G2 Fillet</name>
+  <description>Curvature-continuous (G1/G2/G3) fillets on solid edges, with curvature combs and a seam continuity report.</description>
+  <version>0.1.0</version>
+  <date>2026-12-04</date>
+  <maintainer email="">corbin</maintainer>
+  <license file="LICENSE">LGPL-2.1-or-later</license>
+  <freecadmin>1.1.0</freecadmin>
+  <content>
+    <workbench>
+      <classname>G2FilletWorkbench</classname>
+      <subdirectory>./</subdirectory>
+      <icon>freecad/g2fillet/resources/icons/G2Fillet.svg</icon>
+      <tag>fillet</tag>
+      <tag>surfacing</tag>
+      <tag>curvature</tag>
+    </workbench>
+  </content>
+</package>
