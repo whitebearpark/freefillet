@@ -172,3 +172,42 @@ copies: `chain_stadium_loop` (G1/G2/G3 vs Fusion, highlights run through the cha
 without a visible break) and `rib_on_cylinder` (G1-G3 vs Fusion, including close-ups of the G3
 contact tangency and its end on the cylinder). Verdict: looks right, no visible defects. No
 section-shape constants were changed in Phase 3, so the D-010/D-011 calibration still holds.
+
+## D-016 Setback corners (Phase 4, first part)
+Measured on the user's Fusion R3 setback corner (`tests/reference/fusion`): each edge fillet
+stops 2R from the vertex at a section normal to its edge; the face trim curves are circular
+arcs of radius R (G1 to the contact lines); the corner is 6 bicubic patches (centre, side
+midpoints). Fusion's corner is only ~G1: corner/plane seams have a curvature jump, corner/fillet
+seams gaps up to 0.005 mm and kinks up to 0.6 deg, its own patch seams kinks of 0.25-0.4 deg.
+
+Ours (`core/corner.py`, `core/setback.py`):
+- Scaffold: OCCT fillets the whole group (all chains meeting at the corner) at once; its
+  rolling-ball corner faces are dropped. Edge fillet faces next to a corner get a "setback"
+  end: the plane normal to the spine at the setback distance (default 2R, `setback=` /
+  feature property `Setback`). The blend is built with up to 3 stations past the setback (so
+  the surface there is interior to the interpolation), then cut at the setback section; the
+  corner reads the cut surface's one-sided u-derivatives there.
+- Same layout as Fusion: one patch per (fillet, face) pair, corners C, M_fillet, V, M_face.
+  Fillet side: the k+1 pole rows are the fillet continued past the setback,
+  F(s_b - alpha(v)(1 - u), w), so G<k> (in fact C<k>) to the fillet by construction. alpha is
+  even about the section middle (a_V at the contacts, a_M in the middle): a linear alpha left a
+  kink across the middle spoke. Patch degree across: section degree + 2k (11 for G2, 15 for G3).
+- Face side (planar faces only): trim curve = order-k continuation of both contact lines (the
+  patch corner at V forces it) with 2 fair middle poles; the next k rows are kept in the plane.
+  G<k> to the face by construction. (Fusion's G1 circular arc cannot be used for that reason.)
+- Interior: one linear least-squares solve, third-order thin-plate energy, stiff penalty on the
+  spoke G1 relation c_A + c_B = lam E with lam = 2 cos(pi/n)(1 - t)^3 (regular fan at the
+  valence-2n centre, none at the boundary), weaker penalty on the matching G2 relation
+  B_bb - A_aa - lam^2 A_tt + 2 lam A_ta = mu E + nu c_A, mu/nu refitted 4 times, faded out
+  toward the centre (unfaded it made a curvature spike at the centre of the box corner).
+- Calibration (box R3): trim spread 0.31 x chord (= CHORD_SPREAD_G2), a_M = 1.19 x |M - centroid of
+  side midpoints|. Result vs Fusion: centre (1.44, 18.56, -1.44) vs (1.58, 18.42, -1.58); spoke
+  lengths 4.74/3.78 vs 4.63/3.76 mm; curvature along the spokes 0.25 -> 0.03 -> 0 (Fusion
+  0.26 -> 0.07, then a jump) and 0.26, peak 0.34 -> 0 (Fusion 0.26, peak 0.31, 0.22, jump).
+- Measured: corner/fillet and corner/face seams exact G2/G3 (survive STEP round trip); spokes
+  0.002-0.017 deg (box, prism, mixed), curvature across spokes equal on the symmetric box and
+  within ~8% near the centre on asymmetric corners. Corner seams are measured with a 0.01 R
+  window: the patches build curvature up steeply next to their seams and the default 0.05 R
+  window reported a false 43% G3 miss.
+- G1 corners use our cubic G1 sections (the exact circle is rational and cannot be continued
+  by a polynomial patch).

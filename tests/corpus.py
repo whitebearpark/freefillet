@@ -125,13 +125,44 @@ def rib_on_cylinder():
     return s, [edge_near(s, V(20, 5, 20))], 3.0, "ok"
 
 
+def corner_box():
+    """Phase 4: setback corner, three convex 90 deg edges. The user's Fusion reference box
+    (tests/reference/fusion: 30 x 20 x 40, Y-up, corner at (0, 20, 0)), R3, setback 2R."""
+    s = Part.makeBox(30, 20, 40, V(0, 0, -40))
+    return s, [edge_near(s, p) for p in (V(15, 20, 0), V(0, 10, 0), V(0, 20, -20))], 3.0, "ok"
+
+
+def corner_prism():
+    """Phase 4: asymmetric setback corner at a hexagonal prism's end (one 120 deg, two 90 deg edges)."""
+    s = prism(6)
+    v0 = V(0, 12, 0)
+    return s, [e for e in s.Edges if any((x.Point - v0).Length < 1e-6 for x in e.Vertexes)], 2.0, "ok"
+
+
+def corner_mixed_concave():
+    """Phase 4: setback corner with one concave and two convex edges (end of an L-section)."""
+    s = _clean(Part.makeBox(40, 20, 5).fuse(Part.makeBox(40, 5, 20)))
+    return s, [edge_near(s, p) for p in (V(20, 5, 5), V(0, 12, 5), V(0, 5, 12))], 2.0, "ok"
+
+
+def corner_two_of_three():
+    """Phase 4: only two of the three edges at a vertex selected: refused cleanly (for now)."""
+    s = Part.makeBox(30, 20, 40, V(0, 0, -40))
+    return s, [edge_near(s, p) for p in (V(15, 20, 0), V(0, 10, 0))], 3.0, "fail"
+
+
 def runs_out_of_room():
     """Fillet larger than the faces it must sit on: must fail cleanly."""
     s = Part.makeBox(20, 20, 3)
     return s, [edge_near(s, V(10, 0, 3))], 5.0, "fail"
 
 
+# (case, level) pairs that return a valid, export-clean solid but miss a continuity target;
+# each one is listed in KNOWN_ISSUES.md.
+KNOWN_WEAK = {("corner_mixed_concave", 3)}
+
 CASES = {f.__name__: f for f in [
     box_convex_90, box_concave_90, wedge_120, wedge_60, cylinder_plate_concave, cylinder_top_convex,
     cone_plate_concave, freeform_top, freeform_both, chain_rounded_corner, chain_stadium_loop,
-    end_on_cylinder, rib_on_cylinder, runs_out_of_room]}
+    end_on_cylinder, rib_on_cylinder, corner_box, corner_prism, corner_mixed_concave, corner_two_of_three,
+    runs_out_of_room]}

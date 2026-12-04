@@ -230,10 +230,13 @@ def _classify_fillet_face(scaffold, fface, fillet_faces):
 
 @dataclass
 class _End:
-    kind: str      # "plane" (planar end face), "curved" (curved end face) or "joint" (chain)
+    kind: str      # "plane" (planar end face), "curved" (curved end face), "joint" (chain) or
+                   # "setback" (the fillet stops short of a corner, Phase 4)
     edge: object   # the scaffold edge at this end (cap or joint)
-    face: object   # end face, or the neighbouring fillet face for a joint
+    face: object   # end face, the neighbouring fillet face for a joint, the corner face for a setback
     normal: object = None  # section-plane normal at this end
+    sb: float = None       # setback: station parameter of the setback section
+    corner: object = None  # setback: the corner vertex point
 
 
 def _far_vertex(edge, p):
@@ -248,7 +251,8 @@ class _Segment:
     points (curved end faces, chain joints; both sides of a joint get the same plane).
     """
 
-    def __init__(self, scaffold, fface, fillet_faces, spines, k, tension, radius, in_chain):
+    def __init__(self, scaffold, fface, fillet_faces, spines, k, tension, radius, in_chain,
+                 corner_faces=(), corners=(), setback=None):
         self.old = fface
         self.contacts, self.caps, self.joints = _classify_fillet_face(scaffold, fface, fillet_faces)
         (self.eA, self.faceA), (self.eB, self.faceB) = self.contacts
@@ -266,6 +270,9 @@ class _Segment:
                 p = self.eA.valueAt(t)
                 e, f, joint = min(cands, key=lambda c: c[0].distToShape(Part.Vertex(p))[0])
                 kind = "joint" if joint else ("plane" if "Plane" in f.Surface.TypeId else "curved")
+                if joint and any(f.isSame(c) for c in corner_faces):
+                    self.ends[s] = self._setback_end(e, f, p, corners, setback, s)
+                    continue
                 T = self.T_at(p)
                 if kind == "plane":
                     n = _normal_at_point(f, p)
@@ -274,6 +281,34 @@ class _Segment:
                     n = unit(T - d * T.dot(d))
                 self.ends[s] = _End(kind, e, f, n if n.dot(T) > 0 else -n)
         self.in_chain = in_chain
+
+    def _setback_end(self, e, f, p, corners, setback, s):
+        """End at a setback section: the plane normal to the spine, `setback` from the corner."""
+        corner = min(corners, key=lambda c: (c - p).Length)
+        sp = self.spine
+        a, b = sp.ParameterRange
+        if (sp.valueAt(a) - corner).Length < (sp.valueAt(b) - corner).Length:
+            L = setback
+        else:
+            L = sp.Length - setback
+        if not 0.0 < L < sp.Length or min((sp.valueAt(a) - corner).Length, (sp.valueAt(b) - corner).Length) > 1e-6:
+            raise FilletError(f"the setback ({setback:g} mm) does not fit on an edge at the corner "
+                              f"({sp.Length:.3g} mm long)")
+        psb = sp.valueAt(sp.getParameterByLength(L))
+        T = self.T_at(psb)
+        t = _solve_on_curve_in_plane(self.eA, psb, T, self.eA.Curve.parameter(psb))
+        sb = (t - self.t0) / (self.t1 - self.t0)
+        # the setback must lie inside the scaffold face, with room for a few stations beyond it
+        if not (0.02 < sb < 0.98) or (sb < 0.5) != (s == 0.0):
+            raise FilletError("the setback section lies outside the fillet face (setback too short "
+                              "for this corner, or the edge too short)")
+        return _End("setback", e, f, T, sb=sb, corner=corner)
+
+    def span(self):
+        """Station parameter range that the final face covers (setback ends cut it short)."""
+        lo = self.ends[0.0].sb if 0.0 in self.ends and self.ends[0.0].kind == "setback" else 0.0
+        hi = self.ends[1.0].sb if 1.0 in self.ends and self.ends[1.0].kind == "setback" else 1.0
+        return lo, hi
 
     def T_at(self, p):
         sp = self.spine
@@ -286,6 +321,8 @@ class _Segment:
         if self.closed or not self.ends:
             return T
         e0, e1 = self.ends[0.0], self.ends[1.0]
+        lo, hi = self.span()
+        s = (s - lo) / (hi - lo)  # stations past a setback extrapolate the interpolation
         if not self.in_chain:
             return unit(e0.normal * (1.0 - s) + e1.normal * s)  # D-003 single edge
         T0 = self.T_at(self.eA.valueAt(self.t0))
@@ -307,6 +344,16 @@ class _Segment:
 
     def stations(self, n):
         params = [i / n for i in range(n)] if self.closed else [i / (n - 1) for i in range(n)]
+        lo, hi = self.span()
+        if (lo, hi) != (0.0, 1.0):
+            # n stations over the face, plus up to 3 more past each setback (so the surface near
+            # the setback section is interior to the interpolation, not shaped by its end)
+            h = (hi - lo) / (n - 1)
+            params = [lo + (hi - lo) * i / (n - 1) for i in range(n)]
+            if lo > 0.0:
+                params = [lo - h * j for j in range(min(3, int(lo / h)), 0, -1)] + params
+            if hi < 1.0:
+                params += [hi + h * j for j in range(1, min(3, int((1.0 - hi) / h)) + 1)]
         rows, rB = [], None
         for s in params:
             row, rB = self.row_at(s, rB)
@@ -402,9 +449,69 @@ def _build_all(segs, n_st):
                     params = [p for _, p in reversed(ext)] + params
                     tangents = {i + shift: t for i, t in tangents.items()}
         surf = build_blend_surface(rows, params, periodic=sg.closed, tangents=tangents or None)
-        builds.append({"face": surf.toShape(), "surface": surf, "old": sg.old, "contacts": sg.contacts,
-                       "caps": sg.caps, "ends": sg.ends, "closed": sg.closed, "rows": rows, "seg": sg})
+        b = {"surface": surf, "old": sg.old, "contacts": sg.contacts, "caps": sg.caps, "ends": sg.ends,
+             "closed": sg.closed, "rows": rows, "seg": sg, "setbacks": {}}
+        lo, hi = sg.span()
+        if (lo, hi) != (0.0, 1.0):
+            u0, u1, v0, v1 = surf.bounds()
+            surf.segment(lo if lo > 0.0 else u0, hi if hi < 1.0 else u1, v0, v1)
+            for s_end, sb in ((0.0, lo), (1.0, hi)):
+                if s_end in sg.ends and sg.ends[s_end].kind == "setback":
+                    tA = sg.t0 + (sg.t1 - sg.t0) * sb
+                    tB = sg.row_at(sb)[1]
+                    b["setbacks"][s_end] = {"sb": sb, "tA": tA, "tB": tB,
+                                            "rows": _u_derivative_rows(surf, sb, 1.0 if s_end == 0.0 else -1.0,
+                                                                       sg.k)}
+            b["dev_contacts"] = _trimmed_contact_geometry(b)
+        b["face"] = surf.toShape()
+        builds.append(b)
     return builds
+
+
+def _u_derivative_rows(surf, u, sign, k):
+    """Section poles at u and the poles of d^m/du^m (m = 1..k) there, times sign^m.
+
+    The blend is a tensor B-spline with one Bezier span across, so each derivative of the
+    u = const section is itself a curve with poles = the derivative of each pole column. u must be
+    an end of the (segmented) surface, so one-sided derivatives are taken from inside it.
+    """
+    poles = surf.getPoles()
+    knots, mults, deg = surf.getUKnots(), surf.getUMultiplicities(), surf.UDegree
+    out = [[] for _ in range(k + 1)]
+    for j in range(len(poles[0])):
+        c = Part.BSplineCurve()
+        c.buildFromPolesMultsKnots([row[j] for row in poles], mults, knots, False, deg)
+        out[0].append(c.value(u))
+        for m in range(1, k + 1):
+            out[m].append(c.getDN(u, m) * (sign ** m))
+    return out
+
+
+def _trimmed_contact_geometry(build):
+    """The two contact edges cut back to the face's span (fresh edges, geometry only)."""
+    sg = build["seg"]
+    out = []
+    for i, (e, _) in enumerate(build["contacts"]):
+        out.append(Part.Edge(e.Curve, *_trimmed_range(build, i)))
+    return out
+
+
+def _trimmed_range(build, i):
+    """Parameter range of contact edge i (0 = A, 1 = B) inside the face's span."""
+    sg = build["seg"]
+    e = build["contacts"][i][0]
+    a, b = e.ParameterRange
+    far = {0.0: None, 1.0: None}
+    for s_end in (0.0, 1.0):
+        info = build["setbacks"].get(s_end)
+        if info is not None:
+            far[s_end] = info["tA"] if i == 0 else info["tB"]
+        else:
+            pA = sg.eA.valueAt(sg.t0 if s_end == 0.0 else sg.t1)
+            far[s_end] = (a if i == 0 and s_end == 0.0 else b if i == 0 else
+                          min((a, b), key=lambda t: (e.valueAt(t) - pA).Length))
+    lo, hi = sorted((far[0.0], far[1.0]))
+    return lo, hi
 
 
 def _cap_on_face(surf, end_face, s, tol=1e-7):
@@ -759,8 +866,10 @@ JOINT = "chain joint"
 
 def required_level(label, k):
     """Level a seam must reach: k on contact seams; G1 across chain joints, where the faces
-    being filleted (e.g. a flat side running into a rounded corner) are themselves only G1."""
-    return min(k, 1) if label.startswith(JOINT) else k
+    being filleted (e.g. a flat side running into a rounded corner) are themselves only G1.
+    Spokes inside a setback corner (between its own patches) are held to G1 by a stiff penalty
+    and measure ~0.01 deg; their curvature continuity is approximate (D-016)."""
+    return min(k, 1) if label.startswith(JOINT) or label.startswith("corner spoke") else k
 
 
 def _check(result_shape, builds, radius, k, tolerances=None):
@@ -793,13 +902,15 @@ def _check(result_shape, builds, radius, k, tolerances=None):
 
 
 def g2_fillet(shape, edges, size, continuity=2, tension=0.5, mode="radius",
-              stations=(24, 48, 96, 192), check=True, sew_tol=1e-6, tolerances=None):
+              stations=(24, 48, 96, 192), check=True, sew_tol=1e-6, tolerances=None, setback=None):
     """Fillet `edges` of solid `shape`.
 
     size: equivalent rolling-ball radius (mode='radius') or chord between contact lines
           (mode='chord').
     continuity: 1, 2 or 3 (G1/G2/G3).
     tension: 0..1 cross-section fullness.
+    setback: distance from a corner vertex to where each edge fillet stops, where selected
+             edges meet at a vertex (default 2 x radius, as Fusion 360). Phase 4, D-016.
     Returns FilletResult; on any failure result.shape is the original shape and ok is False.
     """
     msgs = []
@@ -821,13 +932,37 @@ def g2_fillet(shape, edges, size, continuity=2, tension=0.5, mode="radius",
                 continue
             chains.append(tangent_chain(shape, e))
             targets.append((e.valueAt(0.5 * sum(e.ParameterRange)), e.Length))
-        for mid, length in targets:
+        # chains that end at a common vertex are filleted together with a setback corner there
+        from .setback import corner_vertices, check_corner, fillet_corner_group
+        corners = corner_vertices(shape, chains)
+        groups = [[ci] for ci in range(len(chains))]
+        for v, cis in corners:
+            check_corner(shape, v, len(cis))
+            merged = [g for g in groups if any(ci in g for ci in cis)]
+            groups = [g for g in groups if g not in merged] + [sorted(set(sum(merged, [])))]
+
+        def find(mid, length):
             edge = min(current.Edges, key=lambda e: e.distToShape(Part.Vertex(mid))[0] + abs(e.Length - length))
             if edge.distToShape(Part.Vertex(mid))[0] > 1e-6:
                 raise FilletError("a selected edge was consumed by an earlier fillet")
-            radius = size if mode == "radius" else chord_radius(current, edge, size)
-            current, reps, ff = _fillet_one_edge(current, edge, radius, continuity, tension, stations,
-                                                 check, sew_tol, tolerances, msgs)
+            return edge
+
+        for group in groups:
+            if len(group) > 1:
+                if mode != "radius":
+                    raise NotSupportedYet("chord-length mode with setback corners is not handled yet")
+                gedges = [find(*targets[ci]) for ci in group]
+                gcorners = []
+                for v, cis in corners:
+                    if set(cis) <= set(group):
+                        gcorners.append(min(current.Vertexes, key=lambda w: (w.Point - v.Point).Length))
+                current, reps, ff = fillet_corner_group(current, gedges, gcorners, size, continuity, tension,
+                                                        stations, check, tolerances, msgs, setback)
+            else:
+                edge = find(*targets[group[0]])
+                radius = size if mode == "radius" else chord_radius(current, edge, size)
+                current, reps, ff = _fillet_one_edge(current, edge, radius, continuity, tension, stations,
+                                                     check, sew_tol, tolerances, msgs)
             reports += reps
             ffaces += ff
         return FilletResult(current, True, msgs, reports, ffaces)
@@ -903,7 +1038,7 @@ MAX_CONTACT_DEV = 1e-4  # mm; well inside the 1e-3 mm G0 tolerance
 def _contact_deviation(build, samples=60):
     worst = 0.0
     face = build["face"]
-    for e, _ in build["contacts"]:
+    for e in build.get("dev_contacts") or [c for c, _ in build["contacts"]]:
         t0, t1 = e.ParameterRange
         for i in range(samples):
             p = e.valueAt(t0 + (t1 - t0) * (i + 0.5) / samples)

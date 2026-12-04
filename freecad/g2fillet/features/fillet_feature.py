@@ -39,6 +39,9 @@ class G2Fillet:
         add("App::PropertyLength", "Size", "Fillet", "Radius or chord, per Size Mode", 2.0)
         add("App::PropertyFloatConstraint", "Tension", "Fillet",
             "Cross-section fullness, 0 (tight) to 1 (full)", (0.5, 0.0, 1.0, 0.05))
+        add("App::PropertyLength", "Setback", "Fillet",
+            "Where edges meet at a corner: distance from the vertex at which each edge fillet stops "
+            "(0 = 2 x radius, as Fusion 360)", 0.0)
         add("App::PropertyString", "Status", "Result", "Result of the last recompute")
         obj.setEditorMode("Status", 1)
         add("App::PropertyString", "Continuity_Report", "Result", "Measured continuity on each seam")
@@ -63,7 +66,9 @@ class G2Fillet:
                 return
         k = CONTINUITY.index(obj.Continuity) + 1
         mode = "radius" if obj.SizeMode == MODES[0] else "chord"
-        res = g2_fillet(shape, edges, float(obj.Size), continuity=k, tension=float(obj.Tension), mode=mode)
+        setback = float(obj.Setback) if float(obj.Setback) > 0 else None
+        res = g2_fillet(shape, edges, float(obj.Size), continuity=k, tension=float(obj.Tension), mode=mode,
+                        setback=setback)
         obj.Shape = res.shape
         if res.ok:
             obj.Status = "OK" + (": " + "; ".join(m for m in res.messages if m.startswith("WARNING")) if

@@ -43,6 +43,10 @@ VIEWS = {
     "chain_stadium_loop": "joint",
     "end_on_cylinder": "curved_end",
     "rib_on_cylinder": "curved_end",
+    # Phase 4: the camera looks straight at the setback corner's centre
+    "corner_box": "corner",
+    "corner_prism": "corner",
+    "corner_mixed_concave": "corner",
 }
 CASE_LIST = [c for c in (os.environ.get("G2F_CASES", "").split(",") if os.environ.get("G2F_CASES") else VIEWS)]
 
@@ -102,8 +106,30 @@ def fillet_camera(obj, size):
     return c, d, 4.0 * size
 
 
+def corner_camera(obj, size):
+    """Look straight at a setback corner's centre (the vertex shared by its 2n patches)."""
+    shape = obj.Shape
+    patches = [f for f in shape.Faces if "BSpline" in f.Surface.TypeId and len(f.Edges) == 4]
+    best = None
+    for v in shape.Vertexes:
+        n_on = sum(1 for f in patches if any(w.isSame(v) for w in f.Vertexes))
+        if n_on >= 6 and (best is None or n_on > best[1]):
+            best = (v, n_on)
+    if best is None:
+        return fillet_camera(obj, size)
+    c = best[0].Point
+    f = next(f for f in patches if any(w.isSame(best[0]) for w in f.Vertexes))
+    u, v = f.Surface.parameter(c)
+    d = f.normalAt(u, v) * -1.0
+    d.normalize()
+    return c, d, 5.0 * size
+
+
 def focus_camera(obj, size, kind):
-    """Look at a chain joint ("joint") or at the fillet's end on its curved face ("curved_end")."""
+    """Look at a chain joint ("joint"), at the fillet's end on its curved face ("curved_end") or
+    at a setback corner ("corner")."""
+    if kind == "corner":
+        return corner_camera(obj, size)
     shape = obj.Shape
     blends = [f for f in shape.Faces if "BSpline" in f.Surface.TypeId]
     pick = None

@@ -3,6 +3,7 @@ them (+Y) a row of three unfilleted copies (`<case>_plain_for_G<k>`) to fillet i
 system for a side-by-side comparison.
 
     freecadcmd tools/export_step.py [out_dir]
+    (G2F_CASES=a,b exports only those corpus cases)
 
 After writing, every file is read back and the continuity report is run again on the
 re-imported fillet faces, so the export itself is verified (STEP stores B-splines exactly,
@@ -33,7 +34,8 @@ os.makedirs(OUT, exist_ok=True)
 lines = []
 # One radius for every case (easy to match in other CAD); version tag goes in every file name.
 EXPORT_RADIUS = float(os.environ.get("G2F_EXPORT_RADIUS", "3"))
-VERSION = os.environ.get("G2F_EXPORT_VERSION", "v4")
+VERSION = os.environ.get("G2F_EXPORT_VERSION", "v5")
+ONLY = [c for c in os.environ.get("G2F_CASES", "").split(",") if c]  # optional subset of cases
 FRONT_Y = 0.0
 
 
@@ -59,7 +61,8 @@ def check_reimported(path, expected, sizes, fillet_points, joint_points=()):
                 if not nbs or e.Length < 1e-6:
                     continue
                 try:
-                    rep = seam_report(nbs[0], f, e, samples=25, ref_radius=size)
+                    # 0.01 R window: corner patches build up curvature steeply at their seams (D-016)
+                    rep = seam_report(nbs[0], f, e, samples=25, ref_radius=size, h=0.01 * size)
                 except (ArithmeticError, ValueError):  # incl. numpy LinAlgError
                     continue  # degenerate seam (sharp end edge seen edge-on); not a contact seam
                 if rep.g1 < 1.0:  # tangent seams only (skip the sharp end edges)
@@ -74,6 +77,8 @@ def check_reimported(path, expected, sizes, fillet_points, joint_points=()):
 
 
 for name, build in CASES.items():
+    if ONLY and name not in ONLY:
+        continue
     shape, edges, size, expect = build()
     if expect != "ok":
         continue
@@ -111,7 +116,7 @@ for name, build in CASES.items():
     Import.export(objs, path)
     levels, nsol, problems = check_reimported(path, [1, 2, 3], [size] * 3, fillet_points, joint_points)
     lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 -> {levels}"
-                 f"{' (contact, chain joint)' if joint_points else ''}, "
+                 f"{' (contact, chain joint / corner)' if joint_points else ''}, "
                  f"export integrity: {'clean' if not problems else problems}")
     App.closeDocument(doc.Name)
 
