@@ -1,9 +1,11 @@
 """Curvature-continuous blend cross-sections and the blend surface built from them.
 
-A cross-section is a single Bezier curve of degree n = 2k + 1 between two contact points,
-where k is the continuity order (G1 -> cubic, G2 -> quintic, G3 -> septic). The first k+1
-control points are fixed by face A's position/tangent/curvature/curvature-rate at the
-contact point, the last k+1 by face B's. Because the k+1 end control points of a Bezier
+A cross-section is a single Bezier curve between two contact points: degree 3 for G1, and
+for G2/G3 degree 2k + 3 (7 or 9), where k is the continuity order. The first k+1 control
+points are fixed by face A's position/tangent/curvature/curvature-rate at the contact point,
+the last k+1 by face B's. G2/G3 sections carry two more, free, control points in the middle,
+placed to make the section as fair as possible (least squared (k+2)-th derivative), which
+gives the gentle curvature build-up of Fusion 360's curvature fillet (DECISIONS D-011). Because the k+1 end control points of a Bezier
 fix its derivatives up to order k at that end, the section matches each face exactly up
 to G<k> at its ends, at every station.
 
@@ -12,6 +14,9 @@ direction (linkage-curve theorem); our transverse direction is the section direc
 """
 import math
 from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
 
 import FreeCAD as App
 import Part
@@ -97,29 +102,82 @@ def tension_to_tau(tension):
     return 0.2 + 0.8 * tension
 
 
-# Fraction of the contact-to-contact chord used for the end control spread at tension 0.5.
-# Calibrated against Fusion 360's stock G2 ("curvature") fillet: its section curvature profile
-# matches ours with a spread of 0.42 x chord on both a 90 deg box edge (0.424) and a shallow
-# cone/plate turn (0.414). See DECISIONS D-010.
-CHORD_SPREAD = 0.424
+# End control spread, as a fraction of the contact-to-contact chord, at tension 0.5.
+# Calibrated against Fusion 360's stock G2 ("curvature") fillet sections: best fits 0.320 x chord
+# (60 deg wedge) and 0.304 x chord (90 deg box). D-010, D-011.
+CHORD_SPREAD_G2 = 0.31
+
+
+def g3_corner_spread(turn_deg):
+    """G3 end spread as a fraction of the corner distance, by turn angle (deg).
+
+    G3 has no Fusion reference. This is a fit of the spread that minimises the section's peak
+    curvature (0.56 at 30 deg, 0.54 at 63, 0.50 at 90, 0.43 at 120, 0.30 at 150): the build-up
+    is much gentler than G2's while the peak stays at 0.7-1.1 x the G2 peak. D-011.
+    """
+    t = min(max(turn_deg, 30.0), 160.0)
+    return max(0.25, 0.56 - 1.8e-5 * (t - 30.0) ** 2)
+FREE_POLES = 2
+# A fair section inflects once its end spread passes ~0.75 (G2) / ~0.80 (G3) of the distance to
+# the tangent lines' corner, at every turn angle tested (30-150 deg). Cap just below.
+CORNER_CAP = {2: 0.70, 3: 0.75}
+
+
+@lru_cache(maxsize=None)
+def _fairness_matrix(n, order):
+    """M[i][j] = integral over [0,1] of B_i^(order) * B_j^(order) for degree-n Bernstein basis."""
+    t, w = np.polynomial.legendre.leggauss(max(20, n + 4))
+    t, w = (t + 1) / 2, w / 2
+    D = np.zeros((len(t), n + 1))
+    for i in range(n + 1):
+        c = np.zeros(n + 1)
+        c[i] = 1.0
+        for _ in range(order):
+            c = (len(c) - 1) * (c[1:] - c[:-1])
+        m = len(c) - 1
+        D[:, i] = sum(c[j] * math.comb(m, j) * t ** j * (1 - t) ** (m - j) for j in range(m + 1))
+    return D.T @ (w[:, None] * D)
+
+
+def _fair_middle(pa, pb, n, order):
+    """Full pole list: fixed ends pa (P0..Pk) and pb (reversed end), free middle poles least-energy."""
+    fixed = pa + list(reversed(pb))
+    k1 = len(pa)
+    fixed_idx = list(range(k1)) + list(range(n + 1 - len(pb), n + 1))
+    free_idx = [i for i in range(n + 1) if i not in fixed_idx]
+    M = _fairness_matrix(n, order)
+    X = np.array([[p.x, p.y, p.z] for p in fixed])
+    free = -np.linalg.solve(M[np.ix_(free_idx, free_idx)], M[np.ix_(free_idx, fixed_idx)] @ X)
+    out = [None] * (n + 1)
+    for i, p in zip(fixed_idx, fixed):
+        out[i] = p
+    for i, row in zip(free_idx, free):
+        out[i] = App.Vector(*row)
+    return out
 
 
 def section_poles(a, b, k, tension=0.5):
     """Bezier control points (list of n+1 vectors) for a G<k> section from end a to end b."""
     if k not in (1, 2, 3):
         raise ValueError("continuity must be 1, 2 or 3")
-    n = 2 * k + 1
     da, db = _tangent_line_distance(a, b)
     tau = tension_to_tau(tension)
-    if k >= 2:
-        # spread proportional to the chord, never past the tangent lines' corner
-        spread = CHORD_SPREAD * (tau / tension_to_tau(0.5)) * (b.P - a.P).Length
-        ta, tb = min(spread, 0.98 * da) / da, min(spread, 0.98 * db) / db
+    if k == 1:
+        n = 3
+        return _end_controls(a, k, n, da, tau) + list(reversed(_end_controls(b, k, n, db, tau)))
+    n = 2 * k + 1 + FREE_POLES
+    scale = tau / tension_to_tau(0.5)  # tension 0.5 -> calibrated spread
+    cap = CORNER_CAP[k]  # short of where the fair section would inflect
+    if k == 2:
+        spread = CHORD_SPREAD_G2 * scale * (b.P - a.P).Length
+        ta, tb = min(spread, cap * da) / da, min(spread, cap * db) / db
     else:
-        ta = tb = tau
+        turn = math.degrees(math.acos(max(-1.0, min(1.0, -a.t.dot(b.t)))))
+        f = min(g3_corner_spread(turn) * scale, cap)
+        ta = tb = f
     pa = _end_controls(a, k, n, da, ta)
     pb = _end_controls(b, k, n, db, tb)
-    return pa + list(reversed(pb))
+    return _fair_middle(pa, pb, n, k + 2)
 
 
 def build_blend_surface(rows, params, periodic=False):

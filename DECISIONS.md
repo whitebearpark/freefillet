@@ -96,4 +96,22 @@ STEP files back. Measured on sections through the fillets:
   curvature hump near the cone contact (the bright band the user saw). Spread is now
   CHORD_SPREAD x chord, scaled by tension, capped at 0.98 x the corner distance.
   Section-curvature RMS difference vs Fusion on the cone: 0.137 -> 0.024 (1/mm).
-- Still to confirm: wide-turn (wedge_60) and freeform cases against Fusion (v2 files).
+- Superseded by D-011 (fair sections) after the wedge_60 and box_concave v2 comparison.
+
+## D-011 Fair G2/G3 sections (two free middle control points)
+v2 comparison (wedge_60, box_concave): Fusion's G2 curvature builds up more slowly at the
+contact lines (0.17 vs our 0.27 1/mm at 5% across the 60 deg wedge), and our septic G3 started
+flat but overshot to a higher peak, so it did not look smoother than G2. Both come from the
+single Bezier having no free poles once the k+1 poles at each end are fixed.
+Now: G2 is degree 7 and G3 degree 9, with 2 free middle poles that minimise the integral of
+|r^(k+2)|^2 (a linear solve; the end poles are unchanged, so G2/G3 at the seams is exact).
+- G2 spread 0.31 x chord (fits 0.320 on the 60 deg wedge, 0.304 on the 90 deg box). RMS vs Fusion
+  G2 section curvature: box convex 0.007, box concave 0.022, wedge 60 0.027, freeform top
+  0.012, cone 0.046 (1/mm; v1 cone was 0.137).
+- G3 spread by turn angle: a fit of the peak-minimising spread (`g3_corner_spread`). G3 builds
+  up 2-4x more gently than G2, with a peak 0.7-1.1x G2's.
+- A fair section inflects once the spread passes ~0.75 (G2) / ~0.80 (G3) of the corner distance,
+  at every angle 30-150 deg; spreads are capped at 0.70 / 0.75. Tested over turns 20-160 deg and
+  tension 0-1.
+- Along-edge check: sections are identical at 20/50/80% of the wedge (no taper); the tapering
+  highlight seen in Fusion was a reflection of the neighbouring body.

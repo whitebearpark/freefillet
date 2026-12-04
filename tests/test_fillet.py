@@ -108,6 +108,29 @@ class SectionShape(unittest.TestCase):
                         ref = z
                     self.assertGreaterEqual(z.dot(ref), -1e-9, f"G{k} tension {tension}: inflection at t={t:.3f}")
 
+    def test_fair_sections_no_inflection_any_angle(self):
+        """Section poles alone: turns 20-160 deg, G2/G3, tension 0..1, planar faces."""
+        from freecad.g2fillet.core.blend import EndData, section_poles
+        V = App.Vector
+        for turn in (20, 45, 63, 90, 120, 160):
+            th = math.radians(turn)
+            d = math.tan(th / 2)
+            ua, ub = V(-1, 0, 0), V(-math.cos(math.pi - th), math.sin(math.pi - th), 0)
+            pa, pb = ua * d, ub * d
+            ta, tb = ua * -1, ub * -1
+            na = V(0, 0, 1).cross(ta) if V(0, 0, 1).cross(ta).dot(pb - pa) > 0 else V(0, 0, 1).cross(ta) * -1
+            nb = V(0, 0, 1).cross(tb) if V(0, 0, 1).cross(tb).dot(pa - pb) > 0 else V(0, 0, 1).cross(tb) * -1
+            a = EndData(pa, ta, na, V(0, 0, 1), 0.0, 0.0)
+            b = EndData(pb, tb, nb, V(0, 0, 1), 0.0, 0.0)
+            for k in (2, 3):
+                for tension in (0.0, 0.5, 1.0):
+                    c = Part.BezierCurve()
+                    c.setPoles(section_poles(a, b, k, tension))
+                    zs = [c.getD2(i / 200)[1].cross(c.getD2(i / 200)[2]).z for i in range(2, 199)]
+                    big = max(abs(z) for z in zs)
+                    self.assertTrue(min(zs) > -1e-9 * big or max(zs) < 1e-9 * big,
+                                    f"turn {turn} G{k} tension {tension}: inflection")
+
 
 if __name__ == "__main__":
     unittest.main()

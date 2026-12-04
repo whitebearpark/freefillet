@@ -33,7 +33,7 @@ os.makedirs(OUT, exist_ok=True)
 lines = []
 # One radius for every case (easy to match in other CAD); version tag goes in every file name.
 EXPORT_RADIUS = float(os.environ.get("G2F_EXPORT_RADIUS", "3"))
-VERSION = os.environ.get("G2F_EXPORT_VERSION", "v2")
+VERSION = os.environ.get("G2F_EXPORT_VERSION", "v3")
 FRONT_Y = 0.0
 
 
