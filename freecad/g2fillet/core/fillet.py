@@ -84,20 +84,71 @@ def dihedral_interior_angle(shape, edge, t):
     return math.pi - math.acos(max(-1.0, min(1.0, na.dot(nb))))
 
 
-def chord_to_radius(shape, edge, chord, samples=9, rel_tol=1e-3):
-    """Rolling-ball radius giving a constant chord between contact lines.
+def chord_to_radius(shape, edge, chord, samples=9):
+    """First estimate of the rolling-ball radius for a chord: chord = 2 R cos(alpha / 2).
 
-    chord = 2 R cos(alpha / 2) for a wedge of angle alpha. Exact while alpha is constant along
-    the edge; a varying angle needs our own contact solver (planned) and is refused for now.
+    Exact for flat faces meeting at a constant angle alpha; mean over the edge otherwise.
     """
     t0, t1 = edge.ParameterRange
     alphas = [dihedral_interior_angle(shape, edge, t0 + (t1 - t0) * (i + 0.5) / samples) for i in range(samples)]
     radii = [chord / (2.0 * math.cos(a / 2.0)) for a in alphas]
-    if (max(radii) - min(radii)) > rel_tol * max(radii):
-        raise NotSupportedYet(
-            "chord-length mode on an edge whose face angle varies along its length needs the "
-            "add-on's own contact solver (planned); use equivalent-radius mode for this edge")
     return sum(radii) / len(radii)
+
+
+CHORD_REL_TOL = 2e-3  # largest allowed chord variation along the edge with one radius
+
+
+def measured_chords(shape, edge, radius, samples=15):
+    """Chord between OCCT's contact lines, in planes normal to the edge, at sample stations."""
+    try:
+        scaffold = shape.makeFillet(radius, [edge])
+    except Part.OCCError as exc:
+        raise FilletError(f"the fillet does not fit here (scaffold failed: {exc})")
+    skin = Part.Compound(shape.Faces)
+    ffaces = [f for f in scaffold.Faces if _is_new_face(f, skin, 1e-5 * radius)]
+    chords = []
+    for ff in ffaces:
+        contacts, _ = _classify_fillet_face(scaffold, ff, ffaces)
+        (eA, _), (eB, _) = contacts
+        t0, t1 = eA.ParameterRange
+        r = None
+        for i in range(samples):
+            t = t0 + (t1 - t0) * (0.02 + 0.96 * i / (samples - 1))
+            PA = eA.valueAt(t)
+            N = unit(edge.tangentAt(edge.Curve.parameter(PA)))
+            try:
+                r = _solve_on_curve_in_plane(eB, PA, N, eB.Curve.parameter(PA) if r is None else r)
+            except FilletError:
+                r = None  # this plane misses the other contact line near an end; skip it
+                continue
+            chords.append((eB.valueAt(r) - PA).Length)
+    if len(chords) < 0.6 * samples * len(ffaces):
+        raise FilletError("could not measure the chord along this edge")
+    return chords
+
+
+def chord_radius(shape, edge, chord, rel_tol=CHORD_REL_TOL):
+    """Radius whose OCCT contact lines are `chord` apart (secant solve on the measured mean).
+
+    Refuses cleanly when one radius cannot hold the chord constant along the edge (varying
+    face angle or curvature); that case needs the add-on's own contact solver (planned).
+    """
+    r0 = chord_to_radius(shape, edge, chord)
+    cs0 = measured_chords(shape, edge, r0)
+    c0 = sum(cs0) / len(cs0)
+    r1 = r0 * chord / c0
+    for _ in range(8):
+        cs = measured_chords(shape, edge, r1)
+        c1 = sum(cs) / len(cs)
+        if abs(c1 - chord) < 1e-7 * chord:
+            break
+        r0, c0, r1 = r1, c1, r1 + (chord - c1) * (r1 - r0) / (c1 - c0) if abs(c1 - c0) > 1e-15 else r1
+    if max(abs(c - chord) for c in cs) > rel_tol * chord:
+        raise NotSupportedYet(
+            f"chord-length mode: one radius cannot hold a constant {chord:g} mm chord on this edge "
+            f"(it varies {min(cs):.3f}-{max(cs):.3f} mm); this needs the add-on's own contact "
+            "solver (planned). Use equivalent-radius mode for this edge for now.")
+    return r1
 
 
 def _solve_on_curve_in_plane(edge, P0, N, guess):
@@ -431,7 +482,7 @@ def g2_fillet(shape, edges, size, continuity=2, tension=0.5, mode="radius",
             edge = min(current.Edges, key=lambda e: e.distToShape(Part.Vertex(mid))[0] + abs(e.Length - length))
             if edge.distToShape(Part.Vertex(mid))[0] > 1e-6:
                 raise FilletError("a selected edge was consumed by an earlier fillet")
-            radius = size if mode == "radius" else chord_to_radius(current, edge, size)
+            radius = size if mode == "radius" else chord_radius(current, edge, size)
             current, reps, ff = _fillet_one_edge(current, edge, radius, continuity, tension, stations,
                                                  check, sew_tol, tolerances, msgs)
             reports += reps
