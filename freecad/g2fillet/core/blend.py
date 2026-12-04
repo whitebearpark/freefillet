@@ -180,11 +180,13 @@ def section_poles(a, b, k, tension=0.5):
     return _fair_middle(pa, pb, n, k + 2)
 
 
-def build_blend_surface(rows, params, periodic=False):
+def build_blend_surface(rows, params, periodic=False, tangents=None):
     """B-spline surface through a list of sections (each a list of n+1 poles).
 
     u runs along the blend (interpolated, cubic), v across (the exact Bezier sections).
     Every section with parameter params[i] is reproduced exactly as the iso-curve u = params[i].
+    tangents: optional {section index: [d pole / du for each pole]}, used at chain joints so
+    two neighbouring blends share their u-derivative there (C1, hence G1, across the joint).
     """
     nsec = len(rows)
     npole = len(rows[0])
@@ -194,6 +196,10 @@ def build_blend_surface(rows, params, periodic=False):
         c = Part.BSplineCurve()
         if periodic:
             c.interpolate(Points=pts, Parameters=list(params) + [params[0] + 1.0], PeriodicFlag=True)
+        elif tangents:
+            tan = [tangents[i][j] if i in tangents else V(0, 0, 0) for i in range(nsec)]
+            c.interpolate(Points=pts, Parameters=list(params), Tangents=tan,
+                          TangentFlags=[i in tangents for i in range(nsec)], Scale=False)
         else:
             c.interpolate(Points=pts, Parameters=list(params))
         curves.append(c)

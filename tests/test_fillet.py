@@ -5,7 +5,7 @@ import FreeCAD as App
 import Part
 
 from freecad.g2fillet.analysis.integrity import export_problems
-from freecad.g2fillet.core.fillet import g2_fillet, chord_to_radius
+from freecad.g2fillet.core.fillet import g2_fillet, chord_to_radius, required_level
 from tests.corpus import CASES, box_convex_90, wedge_120, freeform_top, freeform_both
 
 V = App.Vector
@@ -31,8 +31,9 @@ class CorpusAllLevels(unittest.TestCase):
         self.assertGreaterEqual(len(r.reports), 2, "both contact seams must be measured")
         # export-clean: small tolerances, 2D curves agree with 3D (other CAD trims with them)
         self.assertEqual(export_problems(r.shape), [], f"{name} G{k}")
+        r.shape.check(True)  # strict BOP check: raises on e.g. a curve-on-surface off its tolerance
         for label, rep in r.reports:
-            self.assertGreaterEqual(rep.level(), k, f"{name} G{k} {label}: {rep.summary()}")
+            self.assertGreaterEqual(rep.level(), required_level(label, k), f"{name} G{k} {label}: {rep.summary()}")
 
 
 def _make(name, k):

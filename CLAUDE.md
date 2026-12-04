@@ -1,7 +1,7 @@
 # FreeFillet (internal package name: g2fillet)
 
 FreeCAD add-on: G1/G2/G3 fillets on solid edges, plus curvature combs, zebra stripes and a
-seam continuity report. Read `DECISIONS.md` (why things are the way they are, D-001..D-011)
+seam continuity report. Read `DECISIONS.md` (why things are the way they are, D-001..D-014)
 and `KNOWN_ISSUES.md` before changing the algorithm.
 
 ## Setup (cloud container has no FreeCAD)
@@ -13,7 +13,7 @@ Then `<prefix>/bin/freecadcmd` is the headless interpreter (FreeCAD 1.1.x, OCCT 
 The GUI renderer needs `xvfb-run -a <prefix>/bin/freecad tools/make_review.py`.
 
 ## Commands (run from the repo root)
-- Tests: `freecadcmd tools/run_tests.py` (all must pass; ~1 min). Filter with
+- Tests: `freecadcmd tools/run_tests.py` (all must pass; ~2 min). Filter with
   `G2F_TEST_PATTERN=test_continuity.py`.
 - Corpus table: `freecadcmd tools/corpus_report.py`.
 - STEP demos for the user to compare in Fusion: `freecadcmd tools/export_step.py`
@@ -41,12 +41,15 @@ The GUI renderer needs `xvfb-run -a <prefix>/bin/freecad tools/make_review.py`.
   `g3_corner_spread` or the fairness order. The user reviews by eye in Fusion renders and
   with curvature combs; numbers from section-curvature profiles back up or rule out what
   they see.
-- FreeCAD quirks: `freecad` is a namespace package (append the repo's `freecad/` to
+- Never run `ShapeFix_Wire.fixShifted` on a face that shares its surface and edges with
+  another face (it shifts their pcurves too). Faces with a seam are patched, not rebuilt.
+- FreeCAD quirks: no `Face.isSeam` (a seam is listed twice in `Wire.OrderedEdges`); `freecad` is a namespace package (append the repo's `freecad/` to
   `freecad.__path__`); flush stdout before `os._exit`; surfaces have `getDN` (no getD1);
   `distToShape` to a solid is 0 inside it (use a compound of its faces); `Part.__sortEdges__`
   copies edges; read `Vector2d` as `.x/.y`, not by unpacking.
 
 ## Status
-Phases 0-2 done (single edges and closed loops, any face types). Next: Phase 3 (tangent
-edge chains, fillets ending on curved faces), then Phase 4 (setback corners).
+Phases 0-3 done (single edges, closed loops, tangent chains, fillets ending on curved faces;
+any face types). Chain joints are required at G1 only (`required_level`). Next: Phase 4
+(setback corners).
 Commit messages: no model names. Push to `main` only when the user asks.

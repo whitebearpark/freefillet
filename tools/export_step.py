@@ -23,7 +23,7 @@ import Part  # noqa: E402
 import Import  # noqa: E402
 
 from tests.corpus import CASES  # noqa: E402
-from freecad.g2fillet.core.fillet import g2_fillet  # noqa: E402
+from freecad.g2fillet.core.fillet import g2_fillet, _points_on_face  # noqa: E402
 from freecad.g2fillet.analysis.continuity import seam_report  # noqa: E402
 from freecad.g2fillet.analysis.integrity import export_problems  # noqa: E402
 
@@ -33,19 +33,26 @@ os.makedirs(OUT, exist_ok=True)
 lines = []
 # One radius for every case (easy to match in other CAD); version tag goes in every file name.
 EXPORT_RADIUS = float(os.environ.get("G2F_EXPORT_RADIUS", "3"))
-VERSION = os.environ.get("G2F_EXPORT_VERSION", "v3")
+VERSION = os.environ.get("G2F_EXPORT_VERSION", "v4")
 FRONT_Y = 0.0
 
 
-def check_reimported(path, expected, sizes):
-    """Re-read the STEP file and measure every tangent seam of every non-planar face."""
+def check_reimported(path, expected, sizes, fillet_points, joint_points=()):
+    """Re-read the STEP file and measure every tangent seam of every fillet face (the faces
+    through `fillet_points`; the base solid's own rounded faces are not ours to measure).
+
+    Seams through `joint_points` (chain joints) only need G1: the faces being filleted are
+    only G1 there. Returns the worst contact-seam level and the worst joint level per body.
+    """
     shape = Part.read(path)
     out = []
     front = [s for s in shape.Solids if s.BoundBox.Center.y < FRONT_Y]
     for solid, k, size in zip(sorted(front, key=lambda s: s.BoundBox.XMin), expected, sizes):
-        worst = 9
+        worst, worst_joint = 9, 9
         for f in solid.Faces:
             if "Plane" in f.Surface.TypeId or f.Area < 1e-6:
+                continue
+            if not any(f.distToShape(Part.Vertex(p))[0] < 1e-4 for p in fillet_points):
                 continue
             for e in f.Edges:
                 nbs = [g for g in solid.ancestorsOfType(e, Part.Face) if not g.isSame(f)]
@@ -56,8 +63,12 @@ def check_reimported(path, expected, sizes):
                 except (ArithmeticError, ValueError):  # incl. numpy LinAlgError
                     continue  # degenerate seam (sharp end edge seen edge-on); not a contact seam
                 if rep.g1 < 1.0:  # tangent seams only (skip the sharp end edges)
-                    worst = min(worst, rep.level())
-        out.append(worst)
+                    mid = e.valueAt(0.5 * sum(e.ParameterRange))
+                    if any((mid - p).Length < 1e-4 for p in joint_points):
+                        worst_joint = min(worst_joint, rep.level())
+                    else:
+                        worst = min(worst, rep.level())
+        out.append(worst if worst_joint == 9 else (worst, worst_joint))
     problems = [p for s in shape.Solids for p in export_problems(s)]
     return out, len(shape.Solids), problems
 
@@ -72,6 +83,7 @@ for name, build in CASES.items():
     FRONT_Y = shape.BoundBox.YMax + 0.3 * shape.BoundBox.YLength
     doc = App.newDocument(name)
     objs = []
+    joint_points, fillet_points = [], []
     for k in (1, 2, 3):
         r = g2_fillet(shape, edges, size, continuity=k)
         if not r.ok:
@@ -79,6 +91,11 @@ for name, build in CASES.items():
             continue
         s = r.shape.copy()
         s.translate(V(gap * (k - 1), 0, 0))
+        for ff in r.fillet_faces:
+            fillet_points.append(_points_on_face(ff, 1)[0] + V(gap * (k - 1), 0, 0))
+            for e in ff.Edges:
+                if any(e.isSame(x) for g in r.fillet_faces if not g.isSame(ff) for x in g.Edges):
+                    joint_points.append(e.valueAt(0.5 * sum(e.ParameterRange)) + V(gap * (k - 1), 0, 0))
         o = doc.addObject("Part::Feature", f"G{k}")
         o.Label = f"{name}_G{k}"
         o.Shape = s
@@ -92,8 +109,9 @@ for name, build in CASES.items():
         objs.append(o)
     path = os.path.join(OUT, f"{name}_{VERSION}.step")
     Import.export(objs, path)
-    levels, nsol, problems = check_reimported(path, [1, 2, 3], [size] * 3)
-    lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 -> {levels}, "
+    levels, nsol, problems = check_reimported(path, [1, 2, 3], [size] * 3, fillet_points, joint_points)
+    lines.append(f"{name}: {nsol} bodies, re-imported seam levels G1/G2/G3 -> {levels}"
+                 f"{' (contact, chain joint)' if joint_points else ''}, "
                  f"export integrity: {'clean' if not problems else problems}")
     App.closeDocument(doc.Name)
 

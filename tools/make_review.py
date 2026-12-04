@@ -38,6 +38,11 @@ VIEWS = {
     "cone_plate_concave": (0.3, 0.6, -0.5),
     "freeform_top": (0.15, 1, -0.7),
     "freeform_both": (0.15, 1, -0.7),
+    # Phase 3: the camera looks at a chain joint / at the end on the curved face
+    "chain_rounded_corner": "joint",
+    "chain_stadium_loop": "joint",
+    "end_on_cylinder": "curved_end",
+    "rib_on_cylinder": "curved_end",
 }
 CASE_LIST = [c for c in (os.environ.get("G2F_CASES", "").split(",") if os.environ.get("G2F_CASES") else VIEWS)]
 
@@ -97,6 +102,38 @@ def fillet_camera(obj, size):
     return c, d, 4.0 * size
 
 
+def focus_camera(obj, size, kind):
+    """Look at a chain joint ("joint") or at the fillet's end on its curved face ("curved_end")."""
+    shape = obj.Shape
+    blends = [f for f in shape.Faces if "BSpline" in f.Surface.TypeId]
+    pick = None
+    for f in blends:
+        for e in f.Edges:
+            others = [g for g in shape.ancestorsOfType(e, Part.Face) if not g.isSame(f)]
+            if not others:
+                continue
+            g = others[0]
+            if kind == "joint" and "BSpline" in g.Surface.TypeId:
+                pick = (e, f, g)
+            if kind == "curved_end" and "Cylinder" in g.Surface.TypeId and "Plane" not in g.Surface.TypeId:
+                if pick is None or e.Length < pick[0].Length:
+                    pick = (e, f, g)
+        if pick and kind == "joint":
+            break
+    if pick is None:
+        return fillet_camera(obj, size)
+    e, f, g = pick
+    c = e.valueAt(0.5 * sum(e.ParameterRange))
+    u, v = f.Surface.parameter(c)
+    n = f.normalAt(u, v)
+    t = e.tangentAt(0.5 * sum(e.ParameterRange))
+    side = n.cross(t)  # roughly along the chain / along the fillet
+    side.normalize()
+    d = n * -1.0 + side * 0.6
+    d.normalize()
+    return c, d, 6.0 * size
+
+
 def set_camera(view, cam_spec):
     from pivy import coin
     c, d, height = cam_spec
@@ -128,7 +165,8 @@ for case in CASE_LIST:
             log.write(f"{case} G{k}: {f.Status} | {f.Continuity_Report}\n")
         doc.recompute()
         view = Gui.ActiveDocument.ActiveView
-        cam_spec = fillet_camera(fillets[1], size)
+        spec = VIEWS.get(case)
+        cam_spec = focus_camera(fillets[1], size, spec) if isinstance(spec, str) else fillet_camera(fillets[1], size)
         shots = {"shaded": [], "zebra": [], "combs": []}
         for i, f in enumerate(fillets):
             for g in fillets:

@@ -3,9 +3,9 @@
 Curvature-continuous fillets (G1, G2, G3) on solid edges, plus the tools to judge them:
 curvature combs, zebra (reflection-line) stripes and a seam continuity report.
 
-Status: Phases 0–2 of the project brief. Single edges and closed loops, between any face
-types, including freeform B-spline faces. Edge chains (Phase 3) and setback corners (Phase 4)
-are next.
+Status: Phases 0–3 of the project brief. Single edges, closed loops and tangent edge chains
+(open or closed), between any face types including freeform B-spline faces. Fillets may end
+on planar or curved end faces. Setback corners (Phase 4) are next.
 
 ## Install (development)
 Clone into your FreeCAD `Mod` folder (or symlink it there):

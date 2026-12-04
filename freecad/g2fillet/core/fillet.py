@@ -69,8 +69,8 @@ def _neighbours(shape, face, edge):
 
 
 def _is_seam(face, edge):
-    return sum(1 for e in face.Edges if e.isSame(edge)) > 1 or (
-        hasattr(face, "isSeam") and face.isSeam(edge))
+    """True for a seam edge (in the loop twice). Face.Edges lists it once; OrderedEdges twice."""
+    return any(sum(1 for e in w.OrderedEdges if e.isSame(edge)) > 1 for w in face.Wires)
 
 
 def dihedral_interior_angle(shape, edge, t):
@@ -107,15 +107,14 @@ def measured_chords(shape, edge, radius, samples=15):
     skin = Part.Compound(shape.Faces)
     ffaces = [f for f in scaffold.Faces if _is_new_face(f, skin, 1e-5 * radius)]
     chords = []
-    for ff in ffaces:
-        contacts, _ = _classify_fillet_face(scaffold, ff, ffaces)
-        (eA, _), (eB, _) = contacts
+    for sg in _segments(shape, edge, scaffold, ffaces, 2, 0.5, radius):
+        eA, eB = sg.eA, sg.eB
         t0, t1 = eA.ParameterRange
         r = None
         for i in range(samples):
             t = t0 + (t1 - t0) * (0.02 + 0.96 * i / (samples - 1))
             PA = eA.valueAt(t)
-            N = unit(edge.tangentAt(edge.Curve.parameter(PA)))
+            N = sg.T_at(PA)
             try:
                 r = _solve_on_curve_in_plane(eB, PA, N, eB.Curve.parameter(PA) if r is None else r)
             except FilletError:
@@ -174,8 +173,41 @@ def _solve_on_curve_in_plane(edge, P0, N, guess):
 
 # ---------------------------------------------------------------- core
 
+TANGENT_DEG = 1.0  # faces (or chain edges) meeting within this angle count as tangent
+
+
+def _tangent_at_vertex(edge, vertex):
+    """Unit tangent of `edge` at `vertex`, pointing away from the vertex into the edge."""
+    t0, t1 = edge.ParameterRange
+    at_start = (edge.valueAt(t0) - vertex.Point).Length <= (edge.valueAt(t1) - vertex.Point).Length
+    d = unit(edge.derivative1At(t0 if at_start else t1))
+    return d if at_start else -d
+
+
+def tangent_chain(shape, edge, ang_deg=TANGENT_DEG):
+    """Edges of `shape` joined to `edge` end to end with no corner (the chain OCCT fillets as one)."""
+    chain = [edge]
+    if edge.isClosed():
+        return chain
+    cos_tol = math.cos(math.radians(ang_deg))
+    todo = [(edge, v) for v in edge.Vertexes]
+    while todo:
+        cur, v = todo.pop()
+        out = -_tangent_at_vertex(cur, v)  # direction the chain continues in, beyond v
+        for nxt in shape.ancestorsOfType(v, Part.Edge):
+            if any(nxt.isSame(c) for c in chain) or nxt.Length < 1e-9:
+                continue
+            if _tangent_at_vertex(nxt, v).dot(out) > cos_tol:
+                chain.append(nxt)
+                todo += [(nxt, w) for w in nxt.Vertexes if not w.isSame(v)]
+    return chain
+
+
 def _classify_fillet_face(scaffold, fface, fillet_faces):
-    contacts, caps = [], []
+    """Boundary of one scaffold fillet face: 2 contact edges, cap edges (on end faces) and
+    joint edges (shared with the next fillet face of the same tangent chain)."""
+    contacts, caps, joints = [], [], []
+    cos_tol = math.cos(math.radians(TANGENT_DEG))
     for e in fface.Edges:
         if e.Length < 1e-9 or _is_seam(fface, e):
             continue
@@ -183,69 +215,246 @@ def _classify_fillet_face(scaffold, fface, fillet_faces):
         if not nbs:
             continue
         nb = nbs[0]
-        if any(nb.isSame(f) for f in fillet_faces):
-            raise NotSupportedYet("fillets that meet other fillets (edge chains, corners) arrive in Phases 3-4")
         mid = e.valueAt(0.5 * sum(e.ParameterRange))
-        tangent = _normal_at_point(fface, mid).dot(_normal_at_point(nb, mid)) > math.cos(math.radians(1.0))
-        (contacts if tangent else caps).append((e, nb))
+        tangent = _normal_at_point(fface, mid).dot(_normal_at_point(nb, mid)) > cos_tol
+        if any(nb.isSame(f) for f in fillet_faces):
+            if not tangent:
+                raise NotSupportedYet("fillets that meet at a corner (setback corners) arrive in Phase 4")
+            joints.append((e, nb))
+        else:
+            (contacts if tangent else caps).append((e, nb))
     if len(contacts) != 2:
         raise NotSupportedYet(f"expected 2 contact edges on the fillet face, found {len(contacts)}")
-    return contacts, caps
+    return contacts, caps, joints
 
 
-def _section_plane_normals(eA, caps, T_orig_at, closed):
-    """Returns a function s -> unit section-plane normal along contact edge eA (s in [0, 1])."""
-    if closed or not caps:
-        return lambda s, p: T_orig_at(p)
-    t0, t1 = eA.ParameterRange
-    ends = []
-    for s, t in ((0.0, t0), (1.0, t1)):
-        p = eA.valueAt(t)
-        cap = min(caps, key=lambda c: c[0].distToShape(Part.Vertex(p))[0])
-        end_face = cap[1]
-        if "Plane" not in end_face.Surface.TypeId:
-            raise NotSupportedYet("fillet ending on a curved end face needs surface trimming (planned)")
-        n = _normal_at_point(end_face, p)
-        if n.dot(T_orig_at(p)) < 0:
-            n = -n
-        ends.append(n)
-    n0, n1 = ends
-    return lambda s, p: unit(n0 * (1.0 - s) + n1 * s)
+@dataclass
+class _End:
+    kind: str      # "plane" (planar end face), "curved" (curved end face) or "joint" (chain)
+    edge: object   # the scaffold edge at this end (cap or joint)
+    face: object   # end face, or the neighbouring fillet face for a joint
+    normal: object = None  # section-plane normal at this end
 
 
-def _build_one(original, orig_edge, scaffold, fface, fillet_faces, k, tension, stations, radius):
-    contacts, caps = _classify_fillet_face(scaffold, fface, fillet_faces)
-    (eA, faceA), (eB, faceB) = contacts
-    closed = eA.isClosed()
-    oc = orig_edge.Curve
+def _far_vertex(edge, p):
+    return max(edge.Vertexes, key=lambda v: (v.Point - p).Length).Point
 
-    def T_orig_at(p):
-        return unit(orig_edge.tangentAt(orig_edge.Curve.parameter(p)) if not closed
-                    else orig_edge.derivative1At(oc.parameter(p)))
 
-    plane_n = _section_plane_normals(eA, caps, T_orig_at, closed)
-    t0, t1 = eA.ParameterRange
-    h = 0.1 * radius
-    n_st = stations if not closed else stations
-    params, rows = [], []
-    rB = eB.Curve.parameter(eA.valueAt(t0))
-    for i in range(n_st):
-        s = i / (n_st - 1) if not closed else i / n_st
-        t = t0 + (t1 - t0) * s
-        PA = eA.valueAt(t)
-        Np = plane_n(s, PA)
-        if abs(Np.dot(unit(eA.tangentAt(t)))) < 0.1:
+class _Segment:
+    """One scaffold fillet face and everything needed to build its blend surface.
+
+    Sections are planar (D-003). The plane normal at each end is fixed by the end: the end
+    face's normal for a planar end face, else the spine tangent turned to contain both contact
+    points (curved end faces, chain joints; both sides of a joint get the same plane).
+    """
+
+    def __init__(self, scaffold, fface, fillet_faces, spines, k, tension, radius, in_chain):
+        self.old = fface
+        self.contacts, self.caps, self.joints = _classify_fillet_face(scaffold, fface, fillet_faces)
+        (self.eA, self.faceA), (self.eB, self.faceB) = self.contacts
+        self.closed = self.eA.isClosed()
+        self.k, self.tension, self.h = k, tension, 0.1 * radius
+        probe = _points_on_face(fface, 1)[0]
+        self.spine = min(spines, key=lambda e: e.distToShape(Part.Vertex(probe))[0])
+        self.t0, self.t1 = self.eA.ParameterRange
+        self.ends = {}
+        if not self.closed:
+            cands = [(e, f, False) for e, f in self.caps] + [(e, f, True) for e, f in self.joints]
+            if not cands:
+                raise FilletError("open fillet face with no end edges")
+            for s, t in ((0.0, self.t0), (1.0, self.t1)):
+                p = self.eA.valueAt(t)
+                e, f, joint = min(cands, key=lambda c: c[0].distToShape(Part.Vertex(p))[0])
+                kind = "joint" if joint else ("plane" if "Plane" in f.Surface.TypeId else "curved")
+                T = self.T_at(p)
+                if kind == "plane":
+                    n = _normal_at_point(f, p)
+                else:
+                    d = unit(_far_vertex(e, p) - p)
+                    n = unit(T - d * T.dot(d))
+                self.ends[s] = _End(kind, e, f, n if n.dot(T) > 0 else -n)
+        self.in_chain = in_chain
+
+    def T_at(self, p):
+        sp = self.spine
+        if sp.isClosed():
+            return unit(sp.derivative1At(sp.Curve.parameter(p)))
+        return unit(sp.tangentAt(sp.Curve.parameter(p)))
+
+    def plane_n(self, s, p):
+        T = self.T_at(p)
+        if self.closed or not self.ends:
+            return T
+        e0, e1 = self.ends[0.0], self.ends[1.0]
+        if not self.in_chain:
+            return unit(e0.normal * (1.0 - s) + e1.normal * s)  # D-003 single edge
+        T0 = self.T_at(self.eA.valueAt(self.t0))
+        T1 = self.T_at(self.eA.valueAt(self.t1))
+        return unit(T + (e0.normal - T0) * (1.0 - s) + (e1.normal - T1) * s)
+
+    def row_at(self, s, rB=None):
+        """Section poles at station s in [0, 1] (A side first) and the parameter on eB."""
+        t = self.t0 + (self.t1 - self.t0) * s
+        PA = self.eA.valueAt(t)
+        Np = self.plane_n(s, PA)
+        if abs(Np.dot(unit(self.eA.tangentAt(t)))) < 0.1:
             raise FilletError("section plane nearly tangent to the contact line")
-        rB = _solve_on_curve_in_plane(eB, PA, Np, eB.Curve.parameter(PA) if i == 0 else rB)
-        PB = eB.valueAt(rB)
-        a = face_end_data(faceA, PA, Np, PB, h)
-        b = face_end_data(faceB, PB, Np, PA, h)
-        rows.append(section_poles(a, b, k, tension))
-        params.append(s)
-    surf = build_blend_surface(rows, params, periodic=closed)
-    new_face = surf.toShape()
-    return {"face": new_face, "surface": surf, "old": fface, "contacts": contacts, "caps": caps,
-            "closed": closed, "rows": rows}
+        rB = _solve_on_curve_in_plane(self.eB, PA, Np, self.eB.Curve.parameter(PA) if rB is None else rB)
+        PB = self.eB.valueAt(rB)
+        a = face_end_data(self.faceA, PA, Np, PB, self.h)
+        b = face_end_data(self.faceB, PB, Np, PA, self.h)
+        return section_poles(a, b, self.k, self.tension), rB
+
+    def stations(self, n):
+        params = [i / n for i in range(n)] if self.closed else [i / (n - 1) for i in range(n)]
+        rows, rB = [], None
+        for s in params:
+            row, rB = self.row_at(s, rB)
+            rows.append(row)
+        return params, rows
+
+    def derivative_at_end(self, s, delta=1e-3):
+        """One-sided d(row)/ds at s = 0 or 1 (second-order difference inside the segment)."""
+        sg = 1.0 if s == 0.0 else -1.0
+        r = [self.row_at(s + sg * i * delta)[0] for i in range(3)]
+        return [(r[1][j] * 4.0 - r[0][j] * 3.0 - r[2][j]) * (sg / (2.0 * delta)) for j in range(len(r[0]))]
+
+    def extension(self, s, rows, params):
+        """How far (in s) to extend past a curved end so the blend crosses the end face."""
+        end = self.ends[s]
+        p = self.eA.valueAt(self.t0 if s == 0.0 else self.t1)
+        out = end.normal * (1.0 if s == 1.0 else -1.0)  # pointing out of the segment
+        cap = end.edge
+        a, b = cap.ParameterRange
+        bulge = max(max((cap.valueAt(a + (b - a) * i / 20) - p).dot(out) for i in range(21)), 0.0)
+        speed = min(((rows[-1][j] - rows[-2][j]).Length if s == 1.0 else (rows[1][j] - rows[0][j]).Length)
+                    / (params[1] - params[0]) for j in (0, len(rows[0]) - 1))
+        return 2.0 * bulge / max(speed, 1e-12) + 3.0 * (params[1] - params[0])
+
+
+def _extrapolate(rows, params, s, ds):
+    """Rows continued past end s by quadratic extrapolation of the last three stations."""
+    h = params[1] - params[0]
+    m = max(2, int(math.ceil(ds / h)))
+    if s == 1.0:
+        r0, r1, r2, sg = rows[-1], rows[-2], rows[-3], 1.0
+    else:
+        r0, r1, r2, sg = rows[0], rows[1], rows[2], -1.0
+    out = []
+    for j in range(1, m + 1):
+        x = float(j)
+        c0, c1, c2 = (x + 1) * (x + 2) / 2.0, -x * (x + 2), x * (x + 1) / 2.0
+        out.append(([p0 * c0 + p1 * c1 + p2 * c2 for p0, p1, p2 in zip(r0, r1, r2)], s + sg * j * h))
+    return out
+
+
+def _segments(shape, edge, scaffold, fillet_faces, k, tension, radius):
+    chain = tangent_chain(shape, edge)
+    return [_Segment(scaffold, ff, fillet_faces, chain, k, tension, radius, len(fillet_faces) > 1)
+            for ff in fillet_faces]
+
+
+def _build_all(segs, n_st):
+    """Blend surfaces for all segments of one chain (dicts used by assembly and checks)."""
+    data = []
+    for sg in segs:
+        params, rows = sg.stations(n_st)
+        data.append({"seg": sg, "params": params, "rows": rows, "tangents": {}})
+    # chain joints: one shared section, one shared u-derivative (per unit contact length)
+    joints = []  # [(scaffold joint edge, [(data, s)])]
+    for d in data:
+        for s, end in d["seg"].ends.items():
+            if end.kind != "joint":
+                continue
+            rec = next((j for j in joints if j[0].isSame(end.edge)), None)
+            if rec is None:
+                joints.append((end.edge, [(d, s)]))
+            else:
+                rec[1].append((d, s))
+    for _, users in joints:
+        if len(users) != 2:
+            raise FilletError("a chain joint is not shared by exactly two fillet faces")
+        (d1, s1), (d2, s2) = users
+        i1 = 0 if s1 == 0.0 else len(d1["rows"]) - 1
+        i2 = 0 if s2 == 0.0 else len(d2["rows"]) - 1
+        row = d1["rows"][i1]
+        own = d2["rows"][i2]
+        flip = (own[0] - row[0]).Length > (own[0] - row[-1]).Length
+        d2["rows"][i2] = list(reversed(row)) if flip else list(row)
+        # Each side keeps its own exact one-sided u-derivative. Rotation of the section plane
+        # (a curved spine) only moves section points normal to the joint plane, so the two
+        # cross-joint derivatives stay coplanar with the section tangent: G1 across the joint.
+        # (Averaging them made the blend C1 but bent the straight side near the joint.)
+        d1["tangents"][i1] = d1["seg"].derivative_at_end(s1)
+        d2["tangents"][i2] = d2["seg"].derivative_at_end(s2)
+    builds = []
+    for d in data:
+        sg, params, rows, tangents = d["seg"], d["params"], d["rows"], d["tangents"]
+        for s in (0.0, 1.0):
+            if s in sg.ends and sg.ends[s].kind == "curved":
+                ext = _extrapolate(rows, params, s, sg.extension(s, rows, params))
+                if s == 1.0:
+                    rows = rows + [r for r, _ in ext]
+                    params = params + [p for _, p in ext]
+                else:
+                    shift = len(ext)
+                    rows = [r for r, _ in reversed(ext)] + rows
+                    params = [p for _, p in reversed(ext)] + params
+                    tangents = {i + shift: t for i, t in tangents.items()}
+        surf = build_blend_surface(rows, params, periodic=sg.closed, tangents=tangents or None)
+        builds.append({"face": surf.toShape(), "surface": surf, "old": sg.old, "contacts": sg.contacts,
+                       "caps": sg.caps, "ends": sg.ends, "closed": sg.closed, "rows": rows, "seg": sg})
+    return builds
+
+
+def _cap_on_face(surf, end_face, s, tol=1e-7):
+    """Edge where the (extended) blend surface crosses the curved end face, near u = s.
+
+    For each v across the blend, Newton on u for the signed distance to the end surface. The
+    cap's ends land on the contact vertices (rows at s = 0/1 start and end on the end face).
+    """
+    es = end_face.Surface
+    u_lo, u_hi, v0, v1 = surf.bounds()
+
+    def solve(u, v):
+        for _ in range(60):
+            p = surf.value(u, v)
+            a, b = es.parameter(p)
+            q = es.value(a, b)
+            n = unit(es.normal(a, b))
+            g = (p - q).dot(n)
+            du = surf.getDN(u, v, 1, 0).dot(n)
+            if abs(du) < 1e-14:
+                raise FilletError("the fillet runs along its curved end face")
+            step = g / du
+            u = min(max(u - step, u_lo), u_hi)
+            if abs(step) < 1e-13 and abs(g) < tol * 1e-3:
+                break
+        if abs(g) > tol:
+            raise FilletError("the fillet does not reach across its curved end face")
+        return u
+
+    for n in (40, 80, 160):
+        vs = [v0 + (v1 - v0) * i / n for i in range(n + 1)]
+        us, u = [], s
+        for v in vs:
+            u = solve(u, v)
+            us.append(u)
+        if any(abs(x - u_lo) < 1e-12 or abs(x - u_hi) < 1e-12 for x in us):
+            raise FilletError("the fillet's curved end face lies beyond the extended blend")
+        pts = [surf.value(u, v) for u, v in zip(us, vs)]
+        c = Part.BSplineCurve()
+        c.interpolate(Points=pts, Parameters=vs)
+        worst = 0.0
+        for i in range(n):
+            vm = 0.5 * (vs[i] + vs[i + 1])
+            pm = c.value(vm)
+            a, b = es.parameter(pm)
+            worst = max(worst, (es.value(a, b) - pm).Length, surf.toShape().distToShape(Part.Vertex(pm))[0]
+                        if i % 8 == 0 else 0.0)
+        if worst < 1e-5:
+            return Part.Edge(c)
+    raise FilletError(f"could not trace the fillet's end on its curved end face ({worst:.1e} mm)")
 
 
 def _rebuild_end_face(end_face, old_caps, new_caps):
@@ -313,12 +522,18 @@ def _raise_vertex_tolerances(face):
     the far end and grew its tolerance to the cap length (mm-sized; Fusion then warped the
     fillet end after STEP export).
     """
+    surf = face.Surface
     for e in face.Edges:
         a, b = e.ParameterRange
         ends = [(e.valueAt(a), e.valueAt(b))]
         try:
             c2, pa, pb = face.curveOnSurface(e)[:3]
-            ends.append(tuple(face.Surface.value(c2.value(t).x, c2.value(t).y) for t in (pa, pb)))
+            ends.append(tuple(surf.value(c2.value(t).x, c2.value(t).y) for t in (pa, pb)))
+            # the edge tolerance must cover its own 2D/3D deviation (BOP check, other CAD)
+            dev = max((surf.value(c2.value(pa + (pb - pa) * i / 200).x, c2.value(pa + (pb - pa) * i / 200).y)
+                       - e.valueAt(a + (b - a) * i / 200)).Length for i in range(201))
+            if 1.5 * dev > e.Tolerance:
+                e.limitTolerance(1.5 * dev, 1e9)
         except Exception:  # noqa: BLE001 - no stored pcurve (planes): nothing more to cover
             pass
         for v in e.Vertexes:
@@ -328,8 +543,13 @@ def _raise_vertex_tolerances(face):
                 v.limitTolerance(need, 1e9)  # raises only; edits the shared vertex in place
 
 
-def _bounded_face(surface, wire, pcurves=True):
-    """Face on `surface` bounded by `wire`, keeping the wire's edges (no copies)."""
+def _bounded_face(surface, wire, pcurves=True, target_area=None):
+    """Face on `surface` bounded by `wire`, keeping the wire's edges (no copies).
+
+    Both wire orientations are tried. On a periodic or unbounded surface both give a face of
+    positive area (one is the complement), so the one closest to `target_area` wins.
+    """
+    found = []
     for w in (wire, wire.reversed()):
         cand = Part.Face(surface, w)
         if pcurves:
@@ -339,23 +559,70 @@ def _bounded_face(surface, wire, pcurves=True):
             for x in cand.Edges:
                 sfe.fixAddPCurve(x, cand, False, 1e-7)
                 sfe.fixSameParameter(x)
-        if cand.Area > 0:
-            if pcurves:
-                _raise_vertex_tolerances(cand)
-            return cand
-    return None
+            # on a periodic surface a projected pcurve can land one period away from its
+            # neighbours (seen on a cylindrical end face); shift it back into the loop
+            Part.ShapeFix.Wire(cand.OuterWire, cand, 1e-7).fixShifted()
+        try:
+            area = cand.Area
+        except Part.OCCError:
+            continue
+        if area > 0 and math.isfinite(area):
+            if target_area is None:
+                found = [(0.0, cand)]
+                break
+            found.append((abs(area - target_area), cand))
+    if not found:
+        return None
+    best = min(found, key=lambda x: x[0])[1]
+    if pcurves:
+        _raise_vertex_tolerances(best)
+    return best
+
+
+def _patch_seamed_face(face, swaps):
+    """`face` with its cap edges swapped in place (faces with a seam edge, e.g. a cylinder).
+
+    Rebuilding such a face from a wire loses the seam's second pcurve (a seam needs one at
+    u = 0 and one at u = 2 pi), so the face keeps its own surface and loop; only the new caps
+    get pcurves, shifted into the loop's period.
+    """
+    new = face.replaceShape([_oriented_like(o, n) for o, n in swaps])
+    sfe = Part.ShapeFix.Edge()
+    for o, n in swaps:
+        x = next(e for e in new.Edges if e.isSame(n))
+        sfe.fixAddPCurve(x, new, False, 1e-7)
+        sfe.fixSameParameter(x)
+        # no ShapeFix_Wire.fixShifted here: the other edges and the surface are shared with the
+        # scaffold face, and shifting their pcurves corrupted it. Check the period instead.
+        old_ends = _pcurve_ends(face, o)
+        new_ends = _pcurve_ends(new, x)
+        if min(max((p - q).Length for p, q in zip(old_ends, ne)) for ne in (new_ends, new_ends[::-1])) > \
+                0.5 * max((old_ends[0] - old_ends[1]).Length, 1e-6) + 1e-6:
+            raise FilletError("the new end edge does not land in the curved end face's period")
+    _raise_vertex_tolerances(new)
+    if not new.isValid() or abs(new.Area - face.Area) > 0.5 * face.Area:
+        raise FilletError("could not re-trim the curved end face")
+    return new
+
+
+def _pcurve_ends(face, edge):
+    c2, a, b = face.curveOnSurface(edge)[:3]
+    return [App.Vector(c2.value(t).x, c2.value(t).y, 0) for t in (a, b)]
 
 
 def _rebuild_face_with(face, swaps):
     """Copy of `face` with edges replaced per swaps [(old, new)], rebuilt from an ordered wire."""
     if len(face.Wires) > 1:
         raise NotSupportedYet("end faces with holes are not handled yet")
-    edges = [e for e in face.OuterWire.Edges if not any(e.isSame(o) for o, _ in swaps)]
-    edges += [n for _, n in swaps]
-    first = next(e for e in edges if any(e.isSame(n) for _, n in swaps))
-    rest = [e for e in edges if not e.isSame(first)]
-    wire = Part.Wire(_ordered_from(first, rest))
-    new = _bounded_face(face.Surface, wire, pcurves="Plane" not in face.Surface.TypeId)
+    if any(_is_seam(face, e) for e in face.Edges):
+        return _patch_seamed_face(face, swaps)
+    else:
+        edges = [e for e in face.OuterWire.Edges if not any(e.isSame(o) for o, _ in swaps)]
+        edges += [n for _, n in swaps]
+        first = next(e for e in edges if any(e.isSame(n) for _, n in swaps))
+        rest = [e for e in edges if not e.isSame(first)]
+        wire = Part.Wire(_ordered_from(first, rest))
+    new = _bounded_face(face.Surface, wire, pcurves="Plane" not in face.Surface.TypeId, target_area=face.Area)
     if new is None:
         raise FilletError("could not rebuild a trimmed end face")
     p = _points_on_face(face, 1)[0]
@@ -374,20 +641,32 @@ def _assemble_shared(scaffold, builds):
     Used for open (non-closed) blends.
     """
     replacements = []
-    end_new = {}  # end face hash -> [face, [(old cap, new cap)]]
+    end_new = []  # [end face, [(old cap, new cap)]]
+    joint_new = []  # [(scaffold joint edge, new shared edge)]
     for b in builds:
         surf = b["surface"]
         (eA, _), (eB, _) = b["contacts"]
-        u0, u1, _, _ = surf.bounds()
         new_caps = []
-        for cap_edge, end_face in b["caps"]:
-            iso = min((Part.Edge(surf.uIso(u)) for u in (u0, u1)), key=lambda c: c.distToShape(cap_edge)[0])
-            iso = iso.replaceShape([(v, _same_orientation(_vertex_near([eA, eB], v.Point), v))
-                                    for v in iso.Vertexes])
-            new_caps.append(iso)
-            end_new.setdefault(end_face.hashCode(), [end_face, []])[1].append((cap_edge, iso))
+        for s, end in b["ends"].items():
+            if end.kind == "joint":
+                done = next((n for o, n in joint_new if o.isSame(end.edge)), None)
+                if done is not None:  # the neighbour segment already built this section edge
+                    new_caps.append(done)
+                    continue
+            cap = _cap_on_face(surf, end.face, s) if end.kind == "curved" else Part.Edge(surf.uIso(s))
+            cap = cap.replaceShape([(v, _same_orientation(_vertex_near([eA, eB], v.Point), v))
+                                    for v in cap.Vertexes])
+            new_caps.append(cap)
+            if end.kind == "joint":
+                joint_new.append((end.edge, cap))
+            else:
+                rec = next((r for r in end_new if r[0].isSame(end.face)), None)
+                if rec is None:
+                    end_new.append([end.face, [(end.edge, cap)]])
+                else:
+                    rec[1].append((end.edge, cap))
         wire = Part.Wire(_ordered_from(eA, [eB] + new_caps))
-        face = _bounded_face(surf, wire)
+        face = _bounded_face(surf, wire, target_area=b["old"].Area)
         if face is None:
             raise FilletError("could not bound the blend surface by its contact edges")
         p = _points_on_face(b["old"], 1)[0]
@@ -395,7 +674,7 @@ def _assemble_shared(scaffold, builds):
             face.reverse()
         b["face"] = face
         replacements.append((b["old"], face))
-    for end_face, caps in end_new.values():
+    for end_face, caps in end_new:
         replacements.append((end_face, _rebuild_face_with(end_face, caps)))
     out = scaffold.replaceShape(replacements)
     shells = out.Shells
@@ -419,6 +698,8 @@ def _assemble(scaffold, builds, sew_tol):
             shared_err = "; ".join(problems) or "shared-edge result invalid"
         except (FilletError, Part.OCCError) as exc:
             shared_err = str(exc)
+        if any(e.kind != "plane" for b in builds for e in b["ends"].values()):
+            raise FilletError(f"could not assemble the fillet: {shared_err}")
         for b in builds:
             b["face"] = b["surface"].toShape()
     try:
@@ -434,12 +715,11 @@ def _assemble_sewn(scaffold, builds, sew_tol):
         surf = b["surface"]
         if b["closed"]:
             continue
-        u0, u1, _, _ = surf.bounds()
         for cap_edge, end_face in b["caps"]:
             # which end of the blend does this cap sit at?
             mid = cap_edge.valueAt(0.5 * sum(cap_edge.ParameterRange))
-            c0 = Part.Edge(surf.uIso(u0))
-            c1 = Part.Edge(surf.uIso(u1))
+            c0 = Part.Edge(surf.uIso(0.0))
+            c1 = Part.Edge(surf.uIso(1.0))
             newc = c0 if c0.distToShape(Part.Vertex(mid))[0] < c1.distToShape(Part.Vertex(mid))[0] else c1
             key = end_face.hashCode()
             rec = end_map.setdefault(key, (end_face, [], []))
@@ -463,6 +743,8 @@ def _assemble_sewn(scaffold, builds, sew_tol):
     if solid.Volume < 0:
         solid = Part.Solid(shell.reversed())
     solid.fix(sew_tol, sew_tol, sew_tol)
+    for f in solid.Faces:
+        _raise_vertex_tolerances(f)  # tolerances that cover the real 2D/3D deviation
     return solid
 
 
@@ -472,14 +754,25 @@ def _find_face_like(shape, ref_face):
     return best
 
 
+JOINT = "chain joint"
+
+
+def required_level(label, k):
+    """Level a seam must reach: k on contact seams; G1 across chain joints, where the faces
+    being filleted (e.g. a flat side running into a rounded corner) are themselves only G1."""
+    return min(k, 1) if label.startswith(JOINT) else k
+
+
 def _check(result_shape, builds, radius, k, tolerances=None):
     from ..analysis.continuity import seam_report
     reports, ffaces = [], []
     for b in builds:
-        ff = _find_face_like(result_shape, b["face"])
-        ffaces.append(ff)
+        ffaces.append(_find_face_like(result_shape, b["face"]))
+    seen = []
+    n_contact = n_joint = 0
+    for ff in ffaces:
         for e in ff.Edges:
-            if e.Length < 1e-9 or _is_seam(ff, e):
+            if e.Length < 1e-9 or _is_seam(ff, e) or any(e.isSame(x) for x in seen):
                 continue
             nbs = _neighbours(result_shape, ff, e)
             if not nbs:
@@ -488,8 +781,14 @@ def _check(result_shape, builds, radius, k, tolerances=None):
             mid = e.valueAt(0.5 * sum(e.ParameterRange))
             if _normal_at_point(ff, mid).dot(_normal_at_point(nb, mid)) < math.cos(math.radians(5.0)):
                 continue  # cap edge (sharp by design)
-            reports.append((f"contact seam {len(reports) + 1}", seam_report(nb, ff, e, ref_radius=radius,
-                                                                              tolerances=tolerances)))
+            seen.append(e)
+            rep = seam_report(nb, ff, e, ref_radius=radius, tolerances=tolerances)
+            if any(nb.isSame(f) for f in ffaces):
+                n_joint += 1
+                reports.append((f"{JOINT} {n_joint}", rep))
+            else:
+                n_contact += 1
+                reports.append((f"contact seam {n_contact}", rep))
     return reports, ffaces
 
 
@@ -513,8 +812,15 @@ def g2_fillet(shape, edges, size, continuity=2, tension=0.5, mode="radius",
             raise FilletError("input must be a valid solid")
         current = shape
         reports, ffaces = [], []
-        # Edges are processed one at a time; later edges are found again by geometry.
-        targets = [(e.valueAt(0.5 * sum(e.ParameterRange)), e.Length) for e in edges]
+        # Edges are processed one tangent chain at a time (OCCT fillets the whole chain);
+        # later edges are found again by geometry. A selected edge in an already selected
+        # chain adds nothing.
+        targets, chains = [], []
+        for e in edges:
+            if any(any(e.isSame(c) for c in ch) for ch in chains):
+                continue
+            chains.append(tangent_chain(shape, e))
+            targets.append((e.valueAt(0.5 * sum(e.ParameterRange)), e.Length))
         for mid, length in targets:
             edge = min(current.Edges, key=lambda e: e.distToShape(Part.Vertex(mid))[0] + abs(e.Length - length))
             if edge.distToShape(Part.Vertex(mid))[0] > 1e-6:
@@ -549,6 +855,11 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
         # Default G1 is the exact rolling-ball (circular) fillet, as in Fusion's "tangent"
         # fillet: OCCT's scaffold already is that. Other tensions use our cubic sections.
         solid = Part.Solid(scaffold.Shells[0]) if not scaffold.Solids else scaffold.Solids[0]
+        from ..analysis.integrity import export_problems
+        problems = export_problems(solid)
+        if problems:  # OCCT can return "valid" fillets with mm-sized tolerances (D-009)
+            raise FilletError("the fillet does not fit here (OCCT's rolling-ball fillet is not "
+                              "export-clean: " + "; ".join(problems) + ")")
         if not check:
             return solid, [], []
         reports, ffaces = _check(solid, [{"face": f} for f in fillet_faces], radius, k, tolerances)
@@ -556,9 +867,9 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
         return solid, reports, ffaces
     last_err = None
     best = None
+    segs = _segments(shape, edge, scaffold, fillet_faces, k, tension, radius)
     for n_st in stations:
-        builds = [_build_one(shape, edge, scaffold, ff, fillet_faces, k, tension, n_st, radius)
-                  for ff in fillet_faces]
+        builds = _build_all(segs, n_st)
         dev = max(_contact_deviation(b) for b in builds)
         if dev > MAX_CONTACT_DEV and n_st != stations[-1]:
             last_err = FilletError(f"blend misses its contact lines by {dev:.2e} mm")
@@ -575,7 +886,7 @@ def _fillet_one_edge(shape, edge, radius, k, tension, stations, check, sew_tol, 
         if not check:
             return solid, [], []
         reports, ffaces = _check(solid, builds, radius, k, tolerances)
-        if all(r.level() >= k for _, r in reports):
+        if all(r.level() >= required_level(lab, k) for lab, r in reports):
             msgs.append(f"edge done with {n_st} stations, contact deviation {dev:.1e} mm")
             return solid, reports, ffaces
         last_err = FilletError("continuity check failed: " + "; ".join(r.summary() for _, r in reports))

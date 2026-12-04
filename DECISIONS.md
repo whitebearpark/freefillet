@@ -115,3 +115,53 @@ Now: G2 is degree 7 and G3 degree 9, with 2 free middle poles that minimise the 
   tension 0-1.
 - Along-edge check: sections are identical at 20/50/80% of the wedge (no taper); the tapering
   highlight seen in Fusion was a reflection of the neighbouring body.
+
+## D-012 Tangent edge chains: one blend per scaffold face, shared joint sections (Phase 3)
+OCCT fillets a whole tangent chain from one edge and makes one fillet face per chain edge.
+We keep that topology: each scaffold face gets its own blend surface, and neighbouring blends
+share the joint edge by identity (built once, reused by the second face, no sewing).
+- Joint section: the plane through both contact vertices nearest to normal to the spine there;
+  both sides compute the same plane, and the second side reuses the first side's poles, so
+  the two iso-curves are the same curve.
+- Inside a chain segment the plane normal follows the spine tangent, blended to the end
+  normals (end face or joint). Single edges keep D-003's interpolation unchanged.
+- Across the joint each side's u-interpolation is given its *own* one-sided derivative
+  (second-order difference, delta = 1e-3). Turning the section plane about the spine's
+  curvature axis only moves section points normal to the joint plane, so both cross-joint
+  derivatives are coplanar with the section tangent: G1 (measured 0.0000 deg).
+  Tried first: one averaged derivative per unit contact length (C1). It forced the straight
+  side to take part of the arc side's rotation: the stadium loop needed 192 stations (59 s
+  vs 5 s) and its joint curvature jump rose to 60-100% against the rolling ball's 50%.
+- Joints are required to reach G1 only. The faces being filleted (flat side into a rounded
+  corner) are themselves only G1 there, and OCCT's rolling-ball fillet has the same
+  curvature jump (`required_level`; tests assert ours is no larger). Straight chain segments
+  stay exactly straight up to the joint (tested).
+- Selecting several edges of one chain fillets the chain once.
+
+## D-013 Fillets ending on curved end faces (Phase 3)
+The end section plane cannot be the end face any more. Instead:
+- the end plane is the spine tangent turned to contain both contact vertices;
+- the blend is extended past that end by quadratic extrapolation of the last three section
+  rows (far enough to cover twice the scaffold cap's bulge, plus 3 stations). Rows inside
+  the face stay exact; only rows outside the trimmed face are extrapolated;
+- the cap edge is traced as blend ∩ end surface (Newton on u for each of 41-161 v values,
+  interpolated, checked to 1e-5 mm). Its ends land on the contact vertices, which are swapped in;
+- the end face is rebuilt around the new cap. On a periodic surface both wire orientations
+  give positive area (one is the complement), so the face nearest the old face's area wins,
+  and `ShapeFix_Wire.fixShifted` moves projected pcurves back into the loop's period. An
+  end face with a seam (the rib's cylinder) is patched in place instead (`replaceShape`
+  plus the new cap's pcurve). Rebuilding it from a copied surface lost the seam's second
+  pcurve, and running fixShifted on the patched face shifted pcurves shared with the scaffold
+  face and corrupted it.
+Corpus: `end_on_cylinder` (slanted, convex cylinder end), `rib_on_cylinder` (seamed end face).
+
+## D-014 Tolerances cover the real 2D/3D deviation; strict BOP check
+`Shape.check(True)` (BOPAlgo) failed on freeform_top and the closed loops before Phase 3: the
+blend meets its contact edges within the D-005 budget (up to ~1e-4 mm) but the edges kept
+~1e-7 tolerances. `_raise_vertex_tolerances` now also raises each edge's tolerance to 1.5x
+its measured pcurve deviation (200 samples), on the shared-edge and sewn paths. Every corpus
+result now passes the strict check (asserted in the tests), still far below 1e-3 mm.
+Also: `_is_seam` never fired (FreeCAD has no `Face.isSeam`, and `Face.Edges` lists a seam
+once). It now counts the edge in `Wire.OrderedEdges`, where a seam appears twice.
+The G1 fast path (OCCT's own face) now runs `export_problems` too: on a 4 mm rib at R3,
+OCCT returned a "valid" fillet with a 31 mm tolerance.

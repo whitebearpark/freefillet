@@ -96,6 +96,35 @@ def freeform_both():
     return s, [e], 2.5, "ok"
 
 
+def chain_rounded_corner():
+    """Phase 3: open tangent chain (line, arc, line) round a rounded vertical corner.
+
+    The side faces are a plane, a cylinder and a plane meeting only G1, so the chain joints
+    can only be G1 (OCCT's rolling-ball fillet has the same curvature jump there)."""
+    s = Part.makeBox(40, 20, 20)
+    s = s.makeFillet(8, [edge_near(s, V(40, 20, 10))])
+    return s, [edge_near(s, V(16, 20, 20))], 3.0, "ok"
+
+
+def chain_stadium_loop():
+    """Phase 3: closed tangent chain (4 lines, 4 arcs) round the top of a rounded plate."""
+    s = Part.makeBox(40, 20, 6)
+    s = s.makeFillet(6, [edge_near(s, V(x, y, 3)) for x in (0, 40) for y in (0, 20)])
+    return s, [edge_near(s, V(20, 0, 6))], 2.0, "ok"
+
+
+def end_on_cylinder():
+    """Phase 3: fillet ending on a curved (cylindrical, convex) end face at a slant."""
+    s = _clean(Part.makeBox(40, 20, 20).common(Part.makeCylinder(30, 20, V(10, 10, 0))))
+    return s, [edge_near(s, V(20, 0, 20))], 3.0, "ok"
+
+
+def rib_on_cylinder():
+    """Phase 3: rib top edge ending on the cylinder it stands on (end face has a seam)."""
+    s = _clean(Part.makeCylinder(10, 30).fuse(Part.makeBox(30, 10, 20, V(0, -5, 0))))
+    return s, [edge_near(s, V(20, 5, 20))], 3.0, "ok"
+
+
 def runs_out_of_room():
     """Fillet larger than the faces it must sit on: must fail cleanly."""
     s = Part.makeBox(20, 20, 3)
@@ -104,4 +133,5 @@ def runs_out_of_room():
 
 CASES = {f.__name__: f for f in [
     box_convex_90, box_concave_90, wedge_120, wedge_60, cylinder_plate_concave, cylinder_top_convex,
-    cone_plate_concave, freeform_top, freeform_both, runs_out_of_room]}
+    cone_plate_concave, freeform_top, freeform_both, chain_rounded_corner, chain_stadium_loop,
+    end_on_cylinder, rib_on_cylinder, runs_out_of_room]}
